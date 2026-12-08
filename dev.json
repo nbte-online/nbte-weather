@@ -1,0 +1,30 @@
+{
+    "review": [
+        [
+            "python3",
+            "tools/tile_review.py",
+            "bring"
+        ],
+        [
+            "python3",
+            "tools/tile_review.py",
+            "names",
+            "--check",
+            "../../docs/img/weather-tile-names-0.3.7.png"
+        ],
+        [
+            "python3",
+            "tools/tile_review.py",
+            "icons",
+            "--check",
+            "../../docs/img/weather-tile-icons-0.3.7.png"
+        ],
+        [
+            "python3",
+            "tools/tile_review.py",
+            "screen",
+            "--check",
+            "../../docs/img/weather-screen-0.3.8.png"
+        ]
+    ]
+}

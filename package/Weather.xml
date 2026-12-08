@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Weather: Open-Meteo weather for the ConnectedDrive main-menu tile ("pad") of NBT Evo ID6.
+     1. <hmiViews><pad> registers a "real pad" with CRhmiPadService (HmiMain3D: CAbstractPadView::load reads the pad
+        attributes applicationType (default "OnlineServices" = the ConnectedDrive tile), layoutType (widget name,
+        required), model (required), textModel, iconModel, action, weight, entryButtonFocusID). The pad then appears
+        in the tile's content selection next to BMW's weather / news stubs.
+        layoutType is not documented anywhere in the firmware: the pads below try the name forms that exist in
+        libhmigraphicbase.so (eGfxIdWidgetType_LT_Table_ID6L_Pad_RHMI, eGfxIdImportDefinition_WID_State_ID6L_RHMIPad).
+        slog shows which one generates ("[CAbstractPadView::generate] ... successfully generated pad component").
+     2. A plain "Weather" row in ConnectedDrive (after "Vehicle Apps", like NetLink) with the same lines, so the data
+        path can be checked even where the pad does not render.
+     Ids shared with src/weather_app.cpp. -->
+<pluginApps>
+  <pluginApp applicationType="Custom" applicationWeight="198" entryButtonFocusID="32762" insertAfterFocusID="7514" insertStateID="50" text="Weather">
+    <entryButton id="1" action="60" imageModel="101" />
+    <actions>
+      <hmiAction id="60" target="900" />
+      <raAction id="61" />
+    </actions>
+    <models>
+      <raDataModel id="90" />
+      <raDataModel id="91" />
+      <raDataModel id="92" />
+      <raDataModel id="93" />
+      <raDataModel id="94" />
+      <raDataModel id="95" />
+      <!-- pad: tile rows (raListModel, see showPad), row label in "Contents of main menu" and its preview image
+           (ids from res/make_db.py -> Weather_ALL_Texts.zip / Weather_ALL_Images.zip) -->
+      <!-- CustomMapping: column c binds to the pad widget (LT_Table_ID6L_Com_Pad_NoCall) param named by the c-th key;
+           targetType String / Asset; String defaults must be a TextDB id (docs/connecteddrive-weather.md 15-16) -->
+      <raListModel id="96" modelType="CustomMapping">
+        <columns>
+          <column key="Date_TextDay" targetType="String" defaultValue="2" />
+          <column key="Date_TextMonth" targetType="String" defaultValue="2" />
+          <column key="Date_TextYear" targetType="String" defaultValue="2" />
+          <column key="Smartphone_Icon" targetType="Asset" />
+          <column key="Smartphone_Text" targetType="String" defaultValue="2" />
+          <column key="SmartphoneVisible" targetType="Boolean" />
+          <column key="Smartphone_FirstPhoneVisible" targetType="Boolean" />
+          <column key="Smartphone_IconVisible" targetType="Boolean" />
+        </columns>
+      </raListModel>
+      <!-- picture pad: the Notifications-tile widget draws a large box-free picture and one text line -->
+      <raListModel id="99" modelType="CustomMapping">
+        <columns>
+          <column key="Notification_Icon" targetType="Asset" />
+          <column key="Notification_Text" targetType="String" defaultValue="2" />
+          <column key="NoMessageVisible" targetType="Boolean" />
+          <column key="NoMessage_Text" targetType="String" defaultValue="2" />
+        </columns>
+      </raListModel>
+      <textIdModel id="100" textId="3" />
+      <textIdModel id="97" textId="1" />
+      <imageIdModel id="98" imageId="56001" />
+      <imageIdModel id="101" imageId="56050" />
+    </models>
+    <events>
+      <!-- pad focus events (0.2.2): the app adds params 56 (override mask) and 57 (timeout ms) at trigger time -->
+      <focusEvent id="960" target="950" />
+      <!-- shows the app's own screen; triggered by the dev hook (state file "open"), see weather_app.cpp -->
+      <focusEvent id="965" target="900" />
+    </events>
+    <hmiStates>
+      <hmiState id="900" text="Weather">
+        <components>
+          <label id="991" model="91" text="Weather: waiting for data"><properties><property id="2" value="false"/></properties></label>
+          <label id="992" model="92" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="993" model="93" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="995" model="95" text=" "><properties><property id="2" value="false"/></properties></label>
+          <button id="901" action="61" text="Update now" />
+          <label id="990" model="90" text="Weather"><properties><property id="2" value="false"/></properties></label>
+        </components>
+      </hmiState>
+    </hmiStates>
+    <hmiViews>
+      <!-- 0.3.6: two pads, both box-free, the user picks one in Options > Contents of main menu:
+           950 "Weather" = stock Communication-tile widget (big number, two text lines, icon + text row);
+           951 "Weather (picture)" = stock Notifications-tile widget (large picture, one text line under it).
+           widgetName picks the pad widget; layoutType is ignored by the generator. -->
+      <!-- 0.3.2: one pad. In the emulator all three test pads (OnlineServices / VehicleInformation / Navigation) were
+           listed under ConnectedDrive, so applicationType does not move the pad to another tile.
+           0.3.0: applicationType picks the main-menu tile whose "Contents of main menu" list gets the pad as a radio
+           button. Valid values = padMenuEntry categories in data/ro/app/hmigenengine/hmigen_generationrules.pbg:
+           Settings, Multimedia, Navigation, Radio, Phone, OnlineApps, ConnectedDriveStore, OnlineServicesBON,
+           OnlineServices, VehicleInformation, Addressbook. OnlineServices (CD) is hidden on cars without BON, so the
+           same pad is offered on the two tiles whose lists are visible: My Vehicle and Navigation. -->
+      <pad id="950" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Com_Pad_NoCall" model="96" textModel="97" iconModel="98" weight="10"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e50"/></properties></pad>
+      <pad id="951" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" model="99" textModel="100" iconModel="98" weight="9"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e51"/></properties></pad>
+    </hmiViews>
+  </pluginApp>
+</pluginApps>
