@@ -1,0 +1,14 @@
+{
+  "name": "Weather",
+  "version": "0.3.9",
+  "sha256": "e088f7e3593ae3d7698f92161d1d087fa39c1a47541c2760fed8dcec807c9278",
+  "bytes": 343320,
+  "files": 9,
+  "released": "2026-12-09",
+  "notes": [
+    "Listed in My Vehicle > Apps (apps_list in nbtapp.ini)"
+  ],
+  "requires": [
+    "internet"
+  ]
+}
