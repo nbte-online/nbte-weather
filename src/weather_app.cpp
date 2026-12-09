@@ -20,9 +20,9 @@
 #ifdef WX_DIAG
 /* Diagnostic build (./build-diag.sh): no Parcel/setProperty imports (bisect against 0.1.x), and createApp probes
    dlopen() of candidate plugin files from inside HmiMain3D with the loader's own flags, logging dlerror(). */
-#define WX_APP_VERSION "0.3.8-diag"
+#define WX_APP_VERSION "0.3.9-diag"
 #else
-#define WX_APP_VERSION "0.3.8"
+#define WX_APP_VERSION "0.3.9"
 #endif
 
 namespace {

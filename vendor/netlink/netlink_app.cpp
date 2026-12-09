@@ -34,7 +34,7 @@ extern "C" {
 #include "nl_setup.h"
 }
 
-#define NL_APP_VERSION "0.3.0"
+#define NL_APP_VERSION "0.3.1"
 
 namespace {
 
