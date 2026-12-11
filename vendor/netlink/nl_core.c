@@ -537,6 +537,8 @@ int nl_screen(const NlState *s, char *out, int cap) {
         /* wttr.in gives no UTC offset: that time is GMT, not local */
         if (s->updated[0]) k = snprintf(l[L_LAST], sizeof l[0], "Updated %s%s", s->updated, strstr(s->wx_src, "GMT") ? " GMT" : "");
         if (s->phase == 1) snprintf(l[L_LAST] + k, sizeof l[0] - (size_t)k, "%s", k ? ", checking..." : "Checking...");
+        else if (s->gave_up)
+            snprintf(l[L_LAST] + k, sizeof l[0] - (size_t)k, "%s%d tries failed: Check now", k ? ", " : "", s->gave_up);
         else if (s->next_s >= 60)
             snprintf(l[L_LAST] + k, sizeof l[0] - (size_t)k, "%s %ld min", k ? ", next in" : "Next check in", (s->next_s + 30) / 60);
         else if (s->next_s >= 0)
@@ -577,11 +579,30 @@ static int wifi_key_kind(const char *k) {           /* 1 ssid, 2 passphrase, 0 o
     return 0;
 }
 
+/* hostapd can run several networks: "bss=" (or another "interface=") starts the next one. A hidden one
+ * (ignore_broadcast_ssid=1, the CarPlay link) is not what the car shows people: the first visible network wins,
+ * a hidden one only when nothing else is there. Name and passphrase always come from the same network. */
+static int truthy(const char *v) {
+    while (*v == ' ' || *v == '\t' || *v == '"' || *v == '\'') v++;
+    return (*v >= '1' && *v <= '9') || lower(*v) == 't' || lower(*v) == 'y' || (lower(v[0]) == 'o' && lower(v[1]) == 'n');
+}
+
 int nl_wifi_parse(const char *text, char *ssid, int scap, char *pass, int pcap) {
-    int found = 0;
+    int found = 0, hidden = 0, best = -1;           /* best: found of the kept network, -1 none yet */
+    char cs[40] = "", cp[72] = "";                    /* the network being read */
     if (scap > 0) ssid[0] = 0;
     if (pcap > 0) pass[0] = 0;
-    for (const char *line = text; line && *line && found != 3;) {
+#define NL_WIFI_KEEP()                                                                                          \
+    do {                                                                                                        \
+        if (found && (best < 0 || (best & 4)) && !(hidden && best >= 0)) {                                       \
+            snprintf(ssid, (size_t)scap, "%s", (found & 1) ? cs : "");                                         \
+            snprintf(pass, (size_t)pcap, "%s", (found & 2) ? cp : "");                                         \
+            best = found | (hidden ? 4 : 0);                                                                    \
+        }                                                                                                       \
+        found = hidden = 0;                                                                                     \
+        cs[0] = cp[0] = 0;                                                                                      \
+    } while (0)
+    for (const char *line = text; line && *line;) {
         const char *eol = strchr(line, '\n');
         int len = eol ? (int)(eol - line) : (int)strlen(line);
         char buf[256], key[48], val[128];
@@ -620,6 +641,11 @@ int nl_wifi_parse(const char *text, char *ssid, int scap, char *pass, int pcap) 
         }
         while (kn && key[kn - 1] == '_') kn--;
         key[kn] = 0;
+        if (!strcmp(key, "bss") || (!strcmp(key, "interface") && found)) { NL_WIFI_KEEP(); continue; }
+        if (strstr(key, "ignore_broadcast") || strstr(key, "hidden") || strstr(key, "hide_ssid")) {
+            if (truthy(v)) hidden = 1;
+            continue;
+        }
         int kind = wifi_key_kind(key);
         if (!kind || (found & kind)) continue;
         while (*v == ' ' || *v == '\t') v++;
@@ -633,8 +659,11 @@ int nl_wifi_parse(const char *text, char *ssid, int scap, char *pass, int pcap) 
         int printable = 1;
         for (int i = 0; i < vn; i++) if ((unsigned char)val[i] < 0x20) printable = 0;
         if (!printable) continue;
-        if (kind == 1 && vn <= 32) { snprintf(ssid, (size_t)scap, "%s", val); found |= 1; }
-        if (kind == 2 && vn >= 8 && vn <= 64) { snprintf(pass, (size_t)pcap, "%s", val); found |= 2; }
+        if (kind == 1 && vn <= 32) { snprintf(cs, sizeof cs, "%s", val); found |= 1; }
+        if (kind == 2 && vn >= 8 && vn <= 64) { snprintf(cp, sizeof cp, "%s", val); found |= 2; }
     }
-    return found;
+    NL_WIFI_KEEP();
+#undef NL_WIFI_KEEP
+    memset(cp, 0, sizeof cp);
+    return best < 0 ? 0 : best & 3;
 }

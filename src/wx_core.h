@@ -66,6 +66,11 @@ void wx_whole_temp(char *out, size_t cap, const char *temp);
  * -> length, or -1 when it does not fit. */
 int wx_format_current(char *out, size_t cap, const WxNow *now, const char *place);
 
+/* The CDS value of navigation.GPSPosition ({"GPSPosition":{"latitude":50.4501,"longitude":30.5234}}) -> 1 and the
+ * position in 1e-2 deg (rounded half away from zero), 0 when it is missing, out of range or 0/0 (no fix yet).
+ * The plugin writes only this rounded position: nothing finer leaves the HMI process. */
+int wx_gps_json(const char *text, long *lat_e2, long *lon_e2);
+
 /* Look up key in a current.txt text: copies the value (without the newline) -> 1 found, 0 missing. */
 int wx_kv_get(const char *text, const char *key, char *out, size_t cap);
 

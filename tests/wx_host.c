@@ -29,6 +29,12 @@ int main(int argc, char **argv) {
         else puts(out);
         return 0;
     }
+    if (!strcmp(c, "gpsjson") && argc == 3) {
+        long la, lo;
+        if (wx_gps_json(argv[2], &la, &lo)) printf("%ld %ld\n", la, lo);
+        else puts("none");
+        return 0;
+    }
     if (!strcmp(c, "parse")) {
         const char *text = slurp(argv[2]), *body = text;
         if (!strncmp(text, "HTTP/", 5) && wx_http_body(text, &body) != 200) { puts("none"); return 0; }

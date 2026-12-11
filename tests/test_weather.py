@@ -4,6 +4,7 @@ current.txt contract, and weatherd end-to-end against a local fake Open-Meteo HT
     python3 -m unittest discover -s Weather/tests        (from apps/)
 """
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -56,6 +57,14 @@ class Tmp(unittest.TestCase):
 
 
 class CoreTest(Tmp):
+    def test_gps_json_from_cds(self):
+        self.assertEqual(wx("gpsjson", '{"GPSPosition":{"latitude":50.454900,"longitude":30.523400}}'), "5045 3052\n")
+        self.assertEqual(wx("gpsjson", '{"GPSPosition":{"latitude":-33.8651,"longitude":151.2099}}'), "-3387 15121\n")
+        self.assertEqual(wx("gpsjson", '{"GPSPosition":{"latitude":0.000000,"longitude":0.000000}}'), "none\n")
+        self.assertEqual(wx("gpsjson", '{"GPSPosition":{"latitude":4294.967295,"longitude":30.5}}'), "none\n")
+        self.assertEqual(wx("gpsjson", '{"GPSPosition":{"latitude":50.45}}'), "none\n")
+        self.assertEqual(wx("gpsjson", "garbage"), "none\n")
+
     def test_request_path_rounds_to_hundredths(self):
         self.assertEqual(
             wx("path", 5045, -373).strip(),
@@ -255,12 +264,12 @@ class DaemonTest(Tmp):
         self.env = dict(os.environ, NBTE_CAPS=os.path.join(self.tmp, "caps"))
         self.netlink(online=True)
 
-    def netlink(self, online):
+    def netlink(self, online, **loc):
         """stand in for NetLink: publish capability internet (stack default = loopback reaches the fake server)"""
         old = os.environ.get("NBTE_CAPS")
         os.environ["NBTE_CAPS"] = self.env["NBTE_CAPS"]
         try:
-            bus.provide("internet", {"online": online, "stack": "default"})
+            bus.provide("internet", dict({"online": online, "stack": "default"}, **loc))
         finally:
             if old is None:
                 del os.environ["NBTE_CAPS"]
@@ -298,7 +307,40 @@ class DaemonTest(Tmp):
         rc, text = self.run_once("lat=50.45\nlon=30.52\nplace=Kyiv\ngps_file=%s\n" % gps)
         self.assertEqual(rc, 0)
         self.assertIn("latitude=48.12&longitude=11.52&", FakeMeteo.paths[-1])
-        self.assertIn("place=GPS\n", text)
+        self.assertIn("place=\n", text)                   # Kyiv is far away: no name rather than a wrong one
+
+    def car_gps(self, age=0, fix=1, city=""):
+        line = "v=1 seq=3 t=%d fix=%d" % (int(time.time()) - age, fix)
+        if fix:
+            line += " lat=50.461234 lon=30.514999 alt=170 hdg=90 spd=40 q=1"
+        if city:
+            line += " city=" + city
+        return self.file("gps", line + "\n")        # what the SDK publisher (nbte_gps_cds.hpp) keeps in RAM
+
+    def test_car_gps_from_the_sdk_is_first(self):
+        gps = self.car_gps()
+        rc, text = self.run_once("lat=50.45\nlon=30.52\nplace=Kyiv\ncar_gps=%s\n" % gps)
+        self.assertEqual(rc, 0)
+        self.assertIn("latitude=50.46&longitude=30.51&", FakeMeteo.paths[-1])    # rounded to 0.01 deg here
+        self.assertIn("place=Kyiv\n", text)               # the configured place is near: its name is kept
+        rc, _ = self.run_once("lat=50.45\nlon=30.52\ncar_gps=\n")   # empty car_gps= turns it off
+        self.assertIn("latitude=50.45&longitude=30.52&", FakeMeteo.paths[-1])
+
+    def test_city_from_the_car_map_names_the_tile(self):
+        # far from every other known place (no IP, no NetLink): only the map's city can name it
+        rc, text = self.run_once("geo_host=\ncar_gps=%s\n" % self.car_gps(city="Bila Tserkva"))
+        self.assertEqual(rc, 0)
+        self.assertIn("place=Bila Tserkva\n", text)
+        rc, text = self.run_once("geo_host=\ngps_place=Home\ncar_gps=%s\n" % self.car_gps(city="Bila Tserkva"))
+        self.assertIn("place=Home\n", text)                # an explicit gps_place= still wins
+
+    def test_stale_or_no_fix_car_gps_is_skipped(self):
+        for gps in (self.car_gps(age=2000), self.car_gps(fix=0)):
+            rc, _ = self.run_once("lat=50.45\nlon=30.52\ncar_gps=%s\n" % gps)
+            self.assertEqual(rc, 0)
+            self.assertIn("latitude=50.45&longitude=30.52&", FakeMeteo.paths[-1])
+        rc, _ = self.run_once("lat=50.45\nlon=30.52\ncar_gps=%s\ncar_gps_age=3000\n" % self.car_gps(age=2000))
+        self.assertIn("latitude=50.46&", FakeMeteo.paths[-1])
 
     def test_unusable_gps_falls_back_to_fixed(self):
         gps = self.file("position.txt", GGA_NOFIX + "\n")
@@ -320,6 +362,23 @@ class DaemonTest(Tmp):
         FakeMeteo.paths.clear()
         self.run_once("lat=1\nlon=2\ngeo_host=127.0.0.1\ngeo_port=%d\n" % port)
         self.assertFalse(any(p.startswith("/json") for p in FakeMeteo.paths))   # fixed position: no IP lookup
+
+    def test_netlink_position_before_ip_after_fixed(self):
+        self.netlink(True, lat_e4=394699, lon_e4=-3763, place="Valencia, Spain", loc_src="IP")
+        port = self.srv.server_address[1]
+        rc, text = self.run_once("geo_host=127.0.0.1\ngeo_port=%d\n" % port)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(p.startswith("/json") for p in FakeMeteo.paths))   # NetLink knew: no own IP lookup
+        self.assertIn("latitude=39.46&longitude=-0.37&", FakeMeteo.paths[-1])
+        self.assertIn("place=Valencia\n", text)
+        rc, text = self.run_once("lat=50.45\nlon=30.52\nplace=Kyiv\n")             # a fixed place set by hand wins
+        self.assertIn("latitude=50.45&longitude=30.52&", FakeMeteo.paths[-1])
+
+    def test_shipped_conf_has_no_fixed_city(self):
+        with open(os.path.join(HERE, "..", "res", "weather.conf")) as f:
+            conf = f.read()
+        self.assertNotRegex(conf, r"(?m)^lat=")
+        self.assertRegex(conf, r"(?m)^geo_host=")
 
     def test_bad_reply_writes_placeholder(self):
         FakeMeteo.body = '{"error":true,"reason":"nope"}'
