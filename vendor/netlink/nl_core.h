@@ -61,6 +61,7 @@ typedef struct {
     int humidity;               /* -1 unknown */
     char updated[6];            /* local HH:MM of the last weather fetch, "" unknown */
     long next_s;                /* seconds to the next check, -1 none */
+    int gave_up;                /* that many checks failed in a row: no more until "Check now" (0 = still trying) */
     char wx_fail[48];
     int wifi_looked;            /* sources tried in the last lookup, 0 = not looked yet */
     char wifi_ssid[40];         /* the head unit's own AP (uap0), "" unknown */

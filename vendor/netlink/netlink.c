@@ -17,6 +17,7 @@
  *   netlink-qnx once   [--state DIR] [--conf FILE]   one check, print the screen text
  *   netlink-qnx stop   [--state DIR]
  *   netlink-qnx status [--state DIR]
+ *   netlink-qnx slip --tty DEV --tun DEV [--state DIR]   the ESP32 USB-serial link (nl_slip.c), started by Setup
  * State dir (default /dev/shmem/netlink, RAM): netlink.pid, screen.txt, netlink.log; the HMI screen creates `refresh`
  * to ask for a check now; setup-request / setup.txt are the Setup screen's (see nl_setup_run.h). Other modules get the status as capability "internet" (/dev/shmem/nbte/internet, an nbus
  * state frame, see apps/sdk/nbte_bus.hpp) - not by parsing screen.txt.
@@ -25,6 +26,7 @@
 #include "nl_core.h"
 #include "nl_sys.h"
 #include "nl_setup_run.h"
+int nl_slip_run(const char *tty, const char *tun);   /* nl_slip.c */
 #include "nbte_bus.hpp"          /* nbus: publish machine-readable status for other modules (apps/sdk) */
 
 #define NL_VERSION "0.2.0"
@@ -33,7 +35,8 @@
 #define RESP_CAP 16384
 /* The head unit's own AP (uap0, 172.16.224.1): ConnMngr's config (opt/conn/data/ConfigGen_Options.ini,
  * NetworkingService_uap0.configpath) names /fs/sda0/opt/conn/data/hostapd.conf; the rest are fallbacks. Tried in
- * order, first source that yields a passphrase wins. ';'-separated, override with `wifi_sources=` in netlink.conf:
+ * order, first source that yields a passphrase wins; the name is the first one found (hostapd), a source naming
+ * another network (the hidden CarPlay one) gives no password. ';'-separated, override with `wifi_sources=` in netlink.conf:
  *   file:PATH      read a config file          cmd:PATH ARGS   run a read-only query tool, parse its output
  *   scan:DIR       look through DIR (3 levels) for files named like wlan/wifi/uap/hostapd/wpa/hotspot/wireless
  * Nothing is ever written to any of these. What was tried is listed in <state>/wifi.txt (without the password). */
@@ -56,6 +59,7 @@ static struct {
     long lat_e4, lon_e4;
     char manual_name[48];
     long refresh_s, retry_s;
+    int max_tries;                                   /* failed checks in a row before it stops trying, 0 = never */
     char only_stack[32];
     char wifi_sources[1024];
 } C;
@@ -79,6 +83,7 @@ static void conf_defaults(void) {
     snprintf(C.route_probe, sizeof C.route_probe, "1.1.1.1");
     C.refresh_s = 300;
     C.retry_s = 60;
+    C.max_tries = 10;
     snprintf(C.wifi_sources, sizeof C.wifi_sources, "%s", WIFI_DEFAULT_SOURCES);
 }
 
@@ -108,6 +113,7 @@ static void conf_load(const char *path) {
             else if (!strcmp(k, "dns_system")) C.dns_system = (int)strtol(v, 0, 10);
             else if (!strcmp(k, "refresh")) C.refresh_s = strtol(v, 0, 10);
             else if (!strcmp(k, "retry")) C.retry_s = strtol(v, 0, 10);
+            else if (!strcmp(k, "max_tries")) C.max_tries = (int)strtol(v, 0, 10);
             else if (!strcmp(k, "lat") || !strcmp(k, "lon")) {     /* reuse the "lat,lon" parser for one value */
                 char t[64];
                 long a, b;
@@ -369,10 +375,19 @@ static int http_post(const char *sock, const char *ip, unsigned port, const char
  * nbus_internet_stack, Python nbte.bus.use). Refreshed every cycle; nbus_provide adds "ts", so when NetLink stops
  * the value goes stale and consumers fall back on their own. The values here need no JSON escaping. */
 static void provide_internet(void) {
-    char args[400];
-    snprintf(args, sizeof args,
-             "{\"online\":%s,\"stack\":\"%s\",\"dns\":\"%s\",\"local_ip\":\"%s\",\"public_ip\":\"%s\"}",
-             S.online ? "true" : "false", S.stack, S.dns, S.local_ip, S.public_ip);
+    char args[600], place[48];
+    int k = 0;
+    for (const char *p = S.loc_name; *p && k < (int)sizeof place - 1; p++)     /* no JSON escaping needed after this */
+        if (*p != '"' && *p != '\\' && (unsigned char)*p >= 0x20) place[k++] = *p;
+    place[k] = 0;
+    int n = snprintf(args, sizeof args,
+                     "{\"online\":%s,\"stack\":\"%s\",\"dns\":\"%s\",\"local_ip\":\"%s\",\"public_ip\":\"%s\"",
+                     S.online ? "true" : "false", S.stack, S.dns, S.local_ip, S.public_ip);
+    /* where the car is, as NetLink found it (manual > GPS > IP): Weather and others use it instead of a fixed city */
+    if (S.have_loc && n > 0 && n < (int)sizeof args)
+        n += snprintf(args + n, sizeof args - (size_t)n, ",\"lat_e4\":%ld,\"lon_e4\":%ld,\"place\":\"%s\",\"loc_src\":\"%s\"",
+                      S.lat_e4, S.lon_e4, place, S.loc_src);
+    if (n > 0 && n < (int)sizeof args - 1) snprintf(args + n, sizeof args - (size_t)n, "}");
     nbus_provide("internet", args);
 }
 
@@ -402,12 +417,24 @@ static void wifi_note(const char *what, const char *result) {
 static int wifi_take(const char *text, const char *src) {
     char ssid[40], pass[72];
     int f = nl_wifi_parse(text, ssid, sizeof ssid, pass, sizeof pass);
+    int other = (f & 1) && S.wifi_ssid[0] && strcmp(ssid, S.wifi_ssid);   /* another network (CarPlay): not its password */
     if ((f & 1) && !S.wifi_ssid[0]) snprintf(S.wifi_ssid, sizeof S.wifi_ssid, "%s", ssid);
+    if (other) {
+        char r[80];
+        snprintf(r, sizeof r, "another network \"%s\", skipped", ssid);
+        memset(pass, 0, sizeof pass);
+        wifi_note(src, r);
+        return 0;
+    }
     if ((f & 2) && !S.wifi_pass[0]) {
         snprintf(S.wifi_pass, sizeof S.wifi_pass, "%s", pass);
         snprintf(S.wifi_src, sizeof S.wifi_src, "%s", src);
     } else if ((f & 1) && !S.wifi_src[0]) snprintf(S.wifi_src, sizeof S.wifi_src, "%s", src);
-    wifi_note(src, f == 3 ? "ssid + passphrase" : f == 2 ? "passphrase" : f == 1 ? "ssid only" : "no wifi keys");
+    char r[80];
+    if (f & 1) snprintf(r, sizeof r, "%s \"%s\"", f == 3 ? "ssid + passphrase" : "ssid only", ssid);
+    else snprintf(r, sizeof r, "%s", f == 2 ? "passphrase" : "no wifi keys");
+    memset(pass, 0, sizeof pass);
+    wifi_note(src, r);
     return S.wifi_pass[0] != 0;
 }
 
@@ -730,10 +757,27 @@ static int cmd_serve(void) {
     char refresh[200];
     nl_state_path(refresh, sizeof refresh, "refresh");
     nl_setup_start(g_plugin_dir, http_post);
+    int failed = 0;                                  /* checks in a row without internet */
     for (;;) {
         unlink(refresh);
+        S.gave_up = 0;
         check();
         g_checks++;
+        failed = S.online ? 0 : failed + 1;
+        if (C.max_tries > 0 && failed >= C.max_tries) {
+            /* stop knocking: Setup's own steps and the screen go on, the next check waits for "Check now" */
+            nl_log("offline after %d checks: no more until Check now", failed);
+            S.gave_up = failed;
+            S.next_s = -1;
+            while (access(refresh, F_OK) != 0) {
+                write_screen();
+                nl_setup_tick(S.online, S.local_ip, g_checks);
+                sleep(1);
+            }
+            nl_log("refresh requested");
+            failed = 0;
+            continue;
+        }
         long wait_s = S.online && S.have_wx ? C.refresh_s : C.retry_s;
         for (long left = wait_s; left > 0; left--) {
             S.next_s = left;
@@ -751,6 +795,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--state") && i + 1 < argc) snprintf(g_state, sizeof g_state, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--conf") && i + 1 < argc) snprintf(conf, sizeof conf, "%s", argv[++i]);
+        else if ((!strcmp(argv[i], "--tty") || !strcmp(argv[i], "--tun")) && i + 1 < argc) i++;   /* slip, below */
         else { printf("unknown option %s\n", argv[i]); return 64; }
     }
     conf_defaults();
@@ -764,6 +809,15 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "once")) return cmd_once();
     if (!strcmp(cmd, "stop")) return cmd_stop();
     if (!strcmp(cmd, "status")) return cmd_status();
+    if (!strcmp(cmd, "slip")) {
+        const char *tty = 0, *tun = 0;
+        for (int i = 2; i + 1 < argc; i++) {
+            if (!strcmp(argv[i], "--tty")) tty = argv[i + 1];
+            else if (!strcmp(argv[i], "--tun")) tun = argv[i + 1];
+        }
+        if (!tty || !tun) { printf("usage: netlink-qnx slip --tty DEV --tun DEV [--state DIR]\n"); return 2; }
+        return nl_slip_run(tty, tun);
+    }
     printf("netlink " NL_VERSION "\nusage: netlink-qnx serve|once|stop|status [--state DIR] [--conf FILE]\n");
     return 64;
 }

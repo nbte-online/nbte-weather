@@ -16,7 +16,10 @@
 //   hmiState 810  about text (static labels), version (raDataModel 80)
 //   hmiState 840  Setup (hmiAction 56): the four internet paths; each button is a combinedAction whose raAction
 //                 (701 / 704 / 707 / 710) writes "path <key>" to /dev/shmem/netlink/setup-request and opens 850
-//   hmiState 870 / 900  Hotspot name / password (Enter hotspot name on 850, hmiAction 718): the HMI's own speller
+//   hmiState 920  Choose the hotspot (button 865 on 850, hmiAction 937): the ESP32's scan as buttons 921..926
+//                 (raAction 931..936, labels 941..946, note 947); a pick opens 900 (focusEvent 65); Type the name
+//                 (hmiAction 718) opens the speller
+//   hmiState 870 / 900  Hotspot name / password (Type the name on 920, hmiAction 718): the HMI's own speller
 //                 in an <input>; OK sends the whole text to the resultAction (717 / 741, nl_speller_text); after the
 //                 name the app opens 900 (focusEvent 65), after the password it sends "hotspot" to the daemon and
 //                 opens 850
@@ -34,7 +37,7 @@ extern "C" {
 #include "nl_setup.h"
 }
 
-#define NL_APP_VERSION "0.3.1"
+#define NL_APP_VERSION "0.3.4"
 
 namespace {
 
@@ -58,6 +61,9 @@ const unsigned kOpenNetworkEvent = 61;           // <focusEvent> whose target is
 const unsigned kOpenLocationEvent = 62;          // <focusEvent> whose target is kLocationState
 const unsigned kOpenPathsEvent = 63, kOpenSetupEvent = 64, kOpenPasswordEvent = 65;
 const unsigned kActNameLetter = 716, kActNameDone = 717, kActNameSuggest = 719;
+// "Choose the hotspot" (hmiState 920, T39): the networks the ESP32 sees as buttons 921.. (labels raDataModel 941..,
+// raAction 931..); picking one opens the password; "Type the name" (718) keeps the speller for anything else
+const unsigned kPickState = 920, kPickButton0 = 921, kPickAction0 = 931, kPickModel0 = 941, kPickNoteModel = 947;
 const unsigned kActPassLetter = 740, kActPassDone = 741, kActPassSuggest = 742;
 const unsigned kPollMs = 1000;
 const unsigned kIdlePollMs = 2000;               // screen not in use: only the review request is looked at
@@ -224,6 +230,27 @@ void showSetup(bmw::PluginApp* app) {
     setVisible(app, kStartOverButton, shown != NL_PATH_NONE);
 }
 
+// the hotspot list: the ESP32's last scan reply (esp-scan, written by the pump), one button per network
+char g_networks[NL_SCAN_MAX][NL_SSID_BYTES];
+int g_networkCount = -1;                         // -1: not shown yet
+char g_scanShown[400];
+void showNetworks(bmw::PluginApp* app) {
+    char path[128], text[400];
+    statePath(path, sizeof path, "esp-scan");
+    if (readText(path, text, sizeof text) <= 0) text[0] = 0;
+    if (g_networkCount >= 0 && !strcmp(text, g_scanShown)) return;
+    snprintf(g_scanShown, sizeof g_scanShown, "%s", text);
+    g_networkCount = nl_scan_names(text, g_networks, NL_SCAN_MAX);
+    for (int i = 0; i < NL_SCAN_MAX; i++) {
+        if (i < g_networkCount) app->updateModel(kPickModel0 + i, g_networks[i]);
+        setVisible(app, kPickButton0 + i, i < g_networkCount);
+    }
+    bool esp = pathOfTitle(g_setupShown) == NL_PATH_ESP_USB;  // only the ESP32 scans; Wi-Fi: type the name
+    app->updateModel(kPickNoteModel, g_networkCount > 0 ? "Turn on the iPhone hotspot, pick it:"
+                                     : !esp ? "Type the hotspot name below"
+                                     : text[0] ? "No networks seen - hotspot on?" : "Looking for networks...");
+}
+
 // ---- polling (bmw::Runnable stand-in: vtable D1, D0, run) ------------------------------------------------------
 struct PollRunnable { void** vptr; };
 PollRunnable g_poll;
@@ -255,6 +282,7 @@ void pollRun(void*) {
         if (++g_restartPolls >= kRestartPolls) { g_restartPolls = 0; ensureServer(); }   // the daemon died: back up
         showStatus(app);
         showSetup(app);
+        showNetworks(app);
         ++g_polls;
     }
     app->post(reinterpret_cast<bmw::Runnable*>(&g_poll), inUse ? kPollMs : kIdlePollMs);
@@ -374,6 +402,19 @@ bool onNameDone(void*, const bmw::Parcel& p) {
         g_live->triggerEvent(kOpenPasswordEvent);
     return true;
 }
+bool onPick(unsigned i) {
+    if (!g_live || (int)i >= g_networkCount) return true;
+    snprintf(g_hotspotName, sizeof g_hotspotName, "%s", g_networks[i]);
+    alog("hotspot picked from the list: %u", i);
+    g_live->triggerEvent(kOpenPasswordEvent);
+    return true;
+}
+bool onPick0(void*, const bmw::Parcel&) { return onPick(0); }
+bool onPick1(void*, const bmw::Parcel&) { return onPick(1); }
+bool onPick2(void*, const bmw::Parcel&) { return onPick(2); }
+bool onPick3(void*, const bmw::Parcel&) { return onPick(3); }
+bool onPick4(void*, const bmw::Parcel&) { return onPick(4); }
+bool onPick5(void*, const bmw::Parcel&) { return onPick(5); }
 bool onPasswordDone(void*, const bmw::Parcel& p) {
     char psk[100], text[220];
     if (!spellerText("hotspot password", p, psk, sizeof psk)) return true;
@@ -396,6 +437,8 @@ bool onScreenFocus(void*, const bmw::Parcel&) {
         g_shown[0] = g_setupShown[0] = 0;
         showStatus(g_live);
         showSetup(g_live);
+        g_networkCount = -1;
+        showNetworks(g_live);
         startPolling(g_live);
     }
     return true;
@@ -419,6 +462,11 @@ bool appOnInit(bmw::PluginApp* self) {
     addAction(self, kActNameLetter, &onSpellerKey);
     addAction(self, kActNameSuggest, &onSpellerKey);
     addAction(self, kActNameDone, &onNameDone);
+    {
+        bool (*const picks[NL_SCAN_MAX])(void*, const bmw::Parcel&) = {&onPick0, &onPick1, &onPick2, &onPick3,
+                                                                       &onPick4, &onPick5};
+        for (unsigned i = 0; i < NL_SCAN_MAX; i++) addAction(self, kPickAction0 + i, picks[i]);
+    }
     addAction(self, kActPassLetter, &onSpellerKey);
     addAction(self, kActPassSuggest, &onSpellerKey);
     addAction(self, kActPassDone, &onPasswordDone);
@@ -434,6 +482,7 @@ bool appOnInit(bmw::PluginApp* self) {
     self->addHandler(kPathsState, bmw::kHandlerFocus, f);
     self->addHandler(kSetupState, bmw::kHandlerFocus, f);
     self->addHandler(kStepsState, bmw::kHandlerFocus, f);
+    self->addHandler(kPickState, bmw::kHandlerFocus, f);
     bool ok = self->onInit();
     /* start the daemon at HMI start, not only when the screen opens: other apps (Weather) use the internet
        capability it publishes in /dev/shmem/nbte/internet */

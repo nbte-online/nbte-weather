@@ -24,6 +24,10 @@ static struct {
     char esp_addr[24];          /* the ESP32 on its USB network */
     unsigned esp_port;
     char esp_path[64];          /* takes ssid=...&psk=... */
+    char esp_local[24];         /* our end of the USB-serial link (tun0 on /nbte) */
+    unsigned serial_baud;       /* devc-serusb -b, the ESP32 firmware's SERIAL_BAUD */
+    char slip_tun[64];          /* the tun device of /nbte, "" = <usb_sock>/dev/tun0 */
+    char self[200];             /* netlink-qnx itself (for "slip"), "" = <plugin dir>/netlink-qnx */
     char tool_dir[160];         /* tests and the emulator: take the system tools only from here */
 } K;
 
@@ -33,6 +37,8 @@ static int g_path;
 static char g_ssid[40], g_psk[72];
 static NlFacts F;
 static char g_pan_raw[64];      /* PAN value as the coding shell printed it */
+static char g_pan_full[112];    /* GROUP.FUNC for setc / caflist (from getc), else pan_param */
+static char g_pan_group[64];
 static int g_confirmed;
 static char g_status[48];
 static long g_next[NL_ACT_CHECK + 1];
@@ -43,6 +49,8 @@ static int g_checks_at_ip = -1;
 static char g_ip_seen[16];
 static char g_last_screen[1024];
 static char g_out[BIG];
+static int g_serial, g_ser_vid, g_ser_did;  /* esp-usb: a USB-serial ESP32 (no CDC network): SLIP over tun0 */
+static int g_serusb_pid, g_slip_pid, g_usb_kind_known;
 
 void nl_setup_conf_defaults(void) {
     memset(&K, 0, sizeof K);
@@ -59,6 +67,8 @@ void nl_setup_conf_defaults(void) {
     snprintf(K.esp_addr, sizeof K.esp_addr, "192.168.7.1");
     K.esp_port = 80;
     snprintf(K.esp_path, sizeof K.esp_path, "/nbte/hotspot");
+    snprintf(K.esp_local, sizeof K.esp_local, "192.168.7.2");
+    K.serial_baud = 921600;
 }
 
 int nl_setup_conf_key(const char *k, const char *v) {
@@ -67,11 +77,13 @@ int nl_setup_conf_key(const char *k, const char *v) {
     STR("bt_iface", bt_iface) STR("wifi_iface", wifi_iface) STR("wifi_sock", wifi_sock)
     STR("wifi_driver", wifi_driver) STR("wpa_supplicant", wpa_supplicant) STR("pf_anchor_bt", pf_anchor_bt)
     STR("pf_anchor_wifi", pf_anchor_wifi) STR("usb_sock", usb_sock) STR("esp_addr", esp_addr)
-    STR("esp_path", esp_path) STR("tool_dir", tool_dir)
+    STR("esp_path", esp_path) STR("tool_dir", tool_dir) STR("esp_local", esp_local) STR("slip_tun", slip_tun)
+    STR("self", self)
 #undef STR
     if (!strcmp(k, "coding_timeout")) { K.coding_timeout_ms = (int)strtol(v, 0, 10) * 1000; return 1; }
     if (!strcmp(k, "usb_instance")) { K.usb_instance = (int)strtol(v, 0, 10); return 1; }
     if (!strcmp(k, "esp_port")) { K.esp_port = (unsigned)strtol(v, 0, 10); return 1; }
+    if (!strcmp(k, "serial_baud")) { K.serial_baud = (unsigned)strtol(v, 0, 10); return 1; }
     return 0;
 }
 
@@ -170,13 +182,16 @@ static int coding_get(char *raw, int cap) {
     snprintf(script, sizeof script, "getc %s\nexit\n", K.pan_param);
     if (coding(script) < 0) return -1;
     int v = nl_coding_value(g_out, K.pan_param, raw, cap);
+    if (strchr(K.pan_param, '.')) snprintf(g_pan_full, sizeof g_pan_full, "%s", K.pan_param);
+    else if (nl_coding_group(g_out, K.pan_param, g_pan_group, sizeof g_pan_group))
+        snprintf(g_pan_full, sizeof g_pan_full, "%s.%s", g_pan_group, K.pan_param);
     if (v < 0) nl_log("setup: getc %s gave no readable value: %.120s", K.pan_param, g_out);
     return v;
 }
 
 static int coding_set(const char *value) {
     char script[160];
-    snprintf(script, sizeof script, "setc %s=%s\nstore\nexit\n", K.pan_param, value);
+    snprintf(script, sizeof script, "setc %s=%s\nstore\nexit\n", g_pan_full[0] ? g_pan_full : K.pan_param, value);
     return coding(script);
 }
 
@@ -192,7 +207,9 @@ static void read_coding(void) {
 
 static int save_backup(void) {
     char dir[240], path[280];
-    if (coding("dumpc\nexit\n") < 0 || strlen(g_out) < 64) return 0;
+    char script[96];
+    snprintf(script, sizeof script, "dumpc %s\nexit\n", g_pan_group);   /* the group of the PAN profile */
+    if (coding(script) < 0 || strlen(g_out) < 64) return 0;
     snprintf(dir, sizeof dir, "%s/backups", g_dir);
     mkdir(dir, 0700);
     snprintf(path, sizeof path, "%s/coding-%ld.txt", dir, (long)time(0));
@@ -210,7 +227,9 @@ static int save_backup(void) {
 static int on_value(char *on, int cap) {
     if (K.pan_on_value[0]) { snprintf(on, (size_t)cap, "%s", K.pan_on_value); return 1; }
     if (nl_coding_on_from_off(g_pan_raw, on, cap)) return 1;
-    if (coding("caflist\nexit\n") < 0) return 0;
+    char script[140];
+    snprintf(script, sizeof script, "caflist %s.*\nexit\n", g_pan_full[0] ? g_pan_full : K.pan_param);
+    if (coding(script) < 0) return 0;
     return nl_coding_on_value(g_out, K.pan_param, on, cap);
 }
 
@@ -246,7 +265,7 @@ static void write_coding(void) {
 static int find_iface(const char *text) {
     char list[64];
     snprintf(list, sizeof list, "%s", g_path == NL_PATH_WIFI ? K.wifi_iface :
-                                      g_path == NL_PATH_ESP_USB ? "ecm" : K.bt_iface);
+                                      g_path == NL_PATH_ESP_USB ? "ecm,tun" : K.bt_iface);
     for (char *p = list; p && *p;) {
         char *comma = strchr(p, ',');
         if (comma) *comma++ = 0;
@@ -264,7 +283,47 @@ static int usb_scan(int *bus, int *dev) {
     nl_run(ps, 0, 0, pidin, sizeof pidin, 3000);
     int nbusy = nl_pidin_usb_busy(pidin, busy, 8);
     if (nl_run(usb, 0, 0, g_out, sizeof g_out, 3000) < 0) return 0;
-    return nl_usb_find_net(g_out, busy, nbusy, bus, dev);
+    if (nl_usb_find_net(g_out, busy, nbusy, bus, dev)) { g_serial = 0; return 1; }
+    g_serial = nl_usb_find_serial(g_out, &g_ser_vid, &g_ser_did);
+    return 0;
+}
+
+/* esp-usb over a USB-serial cable: the pump runs and the link has our address */
+static int serial_up(void) { return g_serial && nl_pid_alive(g_slip_pid); }
+
+/* the ESP32 already keeps our hotspot (NVS, survives its restarts): no need to send the password again */
+static int esp_has_hotspot(void) {
+    char path[200], text[512], want[64];
+    if (!g_ssid[0]) return 0;
+    nl_state_path(path, sizeof path, "esp-status");
+    if (nl_read_file(path, text, sizeof text) <= 0) return 0;
+    snprintf(want, sizeof want, " ssid=%s ", g_ssid);
+    return strstr(text, want) != 0;
+}
+
+/* the ESP32 is already online (wifi=up): it keeps a hotspot of its own, the hotspot steps are done (T39) */
+static int esp_online(void) {
+    char path[200], text[512];
+    nl_state_path(path, sizeof path, "esp-status");
+    return nl_read_file(path, text, sizeof text) > 0 && strstr(text, " wifi=up") != 0;
+}
+
+/* what the ESP32 reports (the pump keeps its last replies in <state>), shown on the status row */
+static void esp_note(void) {
+    char path[200], text[512], note[48] = "";
+    nl_state_path(path, sizeof path, "esp-status");
+    if (nl_read_file(path, text, sizeof text) > 0) {
+        const char *ip = strstr(text, " ip=");
+        if (strstr(text, "wifi=up") && ip) snprintf(note, sizeof note, "ESP32 online %.*s", (int)strcspn(ip + 4, " "), ip + 4);
+        else if (strstr(text, "wifi=connecting")) snprintf(note, sizeof note, "ESP32 joining the hotspot...");
+    }
+    nl_state_path(path, sizeof path, "esp-scan");
+    if (!note[0] && nl_read_file(path, text, sizeof text) > 0) {
+        char *list = strchr(text, ':');                  /* "ok scan 2: My iPhone (-48) | Home (-80)" */
+        if (list && g_ssid[0] && !strstr(list, g_ssid)) snprintf(note, sizeof note, "ESP32 does not see %s", g_ssid);
+        else if (list) snprintf(note, sizeof note, "Seen:%s", list + 1);
+    }
+    if (note[0] && strcmp(note, g_status)) snprintf(g_status, sizeof g_status, "%s", note);
 }
 
 static int firewall_has_rule(void) {
@@ -287,7 +346,14 @@ static void probe(int online, const char *local_ip, int checks) {
         int bus, dev;
         snprintf(sockdir, sizeof sockdir, "%s/dev/socket", K.usb_sock);
         F.usb_stack = access(sockdir, F_OK) == 0;
-        F.usb_found = F.usb_stack || usb_scan(&bus, &dev);
+        /* a restarted daemon finds /nbte already up and would skip the scan: learn the device kind once anyway,
+         * else a serial ESP32 is taken for a CDC one (TCP to 192.168.7.1, no pump) - car run 2026-12-10 */
+        if (F.usb_stack && !g_serial && !g_usb_kind_known) g_usb_kind_known = usb_scan(&bus, &dev) || g_serial;
+        if (g_serial) F.usb_stack = F.usb_stack && serial_up();
+        F.usb_found = F.usb_stack || usb_scan(&bus, &dev) || g_serial;
+        if (g_serial && F.usb_stack && !F.esp_told) F.esp_told = esp_has_hotspot();
+        if (g_serial && F.usb_stack && esp_online()) F.hotspot_known = F.esp_told = 1;
+        if (g_serial && F.usb_stack && !F.online) esp_note();
     }
     if (g_path == NL_PATH_WIFI) F.joined = nl_pid_alive(g_wpa_pid);
     if (!F.iface[0]) F.firewall_open = 0;
@@ -362,10 +428,75 @@ static void restore_firewall(const char *anchor) {
     unlink(orig);
 }
 
+/* /dev/serusbN of the USB-serial driver, "" none */
+static int find_serusb(char *tty, int cap) {
+    char dir[200];
+    snprintf(dir, sizeof dir, "%s/dev", K.tool_dir[0] ? K.tool_dir : "");
+    DIR *d = opendir(dir);
+    void *ent;
+    tty[0] = 0;
+    if (!d) return 0;
+    while ((ent = readdir(d))) {
+        const char *name = qm_dirent_name(ent);
+        if (!strncmp(name, "serusb", 6)) { snprintf(tty, (size_t)cap, "%s/%s", dir, name); break; }
+    }
+    closedir(d);
+    return tty[0] != 0;
+}
+
+/* One piece per call, the next tick does the next: USB-serial driver, our io-pkt stack /nbte, tun0 with the link
+ * addresses and the default route to the ESP32, then the pump (netlink-qnx slip) between the serial port and tun0. */
+static void start_serial(void) {
+    char tty[96], arg[48], baud[16], inst[12], prefix[48], sockdir[64], tun[96], self[224];
+    if (!find_serusb(tty, sizeof tty)) {
+        if (nl_pid_alive(g_serusb_pid)) { status("Waiting for the USB serial port"); return; }
+        snprintf(arg, sizeof arg, "vid=0x%04x,did=0x%04x", g_ser_vid, g_ser_did);
+        snprintf(baud, sizeof baud, "-b%u", K.serial_baud);
+        const char *drv[] = {tool("devc-serusb"), "-E", "-F", baud, "-d", arg, 0};
+        g_serusb_pid = nl_spawn(drv, 0);
+        if (g_serusb_pid < 0) status("Cannot start devc-serusb");
+        else status("USB serial %04x:%04x", g_ser_vid, g_ser_did);
+        return;
+    }
+    snprintf(sockdir, sizeof sockdir, "%s/dev/socket", K.usb_sock);
+    if (access(sockdir, F_OK) != 0) {
+        snprintf(inst, sizeof inst, "-i%d", K.usb_instance);
+        snprintf(prefix, sizeof prefix, "prefix=%s", K.usb_sock);
+        const char *pkt[] = {tool("io-pkt-v4-hc"), inst, "-ptcpip", prefix, 0};
+        if (nl_spawn(pkt, 0) < 0) status("Cannot start io-pkt");
+        else status("Network stack %s started", K.usb_sock);
+        return;
+    }
+    const char *show[] = {tool("ifconfig"), "tun0", 0};
+    const char *create[] = {tool("ifconfig"), "tun0", "create", 0};
+    const char *addr[] = {tool("ifconfig"), "tun0", K.esp_local, K.esp_addr, "netmask", "255.255.255.252", "up", 0};
+    const char *route[] = {tool("route"), "add", "default", K.esp_addr, 0};
+    if (run_on(K.usb_sock, show, 0, 0, 0, 3000) != 0) run_on(K.usb_sock, create, 0, g_out, sizeof g_out, 3000);
+    run_on(K.usb_sock, addr, 0, g_out, sizeof g_out, 3000);
+    run_on(K.usb_sock, route, 0, g_out, sizeof g_out, 3000);         /* "exists" on the second pass is fine */
+    if (K.slip_tun[0]) snprintf(tun, sizeof tun, "%s", K.slip_tun);
+    else snprintf(tun, sizeof tun, "%s/dev/tun0", K.usb_sock);
+    if (access(tun, F_OK) != 0) { status("No %s", tun); return; }
+    if (nl_pid_alive(g_slip_pid)) return;
+    if (K.self[0]) snprintf(self, sizeof self, "%s", K.self);
+    else snprintf(self, sizeof self, "%s/netlink-qnx", g_dir);
+    char state[200];
+    nl_state_path(state, sizeof state, "");
+    if (state[0] && state[strlen(state) - 1] == '/') state[strlen(state) - 1] = 0;
+    const char *pump[] = {self, "slip", "--tty", tty, "--tun", tun, "--state", state, 0};
+    g_slip_pid = nl_spawn(pump, 0);
+    if (g_slip_pid < 0) status("Cannot start the SLIP pump");
+    else status("ESP32 link %s <-> %s", tty, tun);
+}
+
 static void start_usb_stack(void) {
     int bus, dev;
     char inst[12], devarg[80], prefix[48];
-    if (!usb_scan(&bus, &dev)) { status("No free USB network device"); return; }
+    if (!usb_scan(&bus, &dev)) {
+        if (g_serial) start_serial();
+        else status("No free USB network device");
+        return;
+    }
     snprintf(inst, sizeof inst, "-i%d", K.usb_instance);
     snprintf(devarg, sizeof devarg, "path=/dev/io-usb/io-usb,busnum=%d,devnum=%d", bus, dev);
     snprintf(prefix, sizeof prefix, "prefix=%s", K.usb_sock);
@@ -374,8 +505,27 @@ static void start_usb_stack(void) {
     status("USB network %s: bus %d dev %d", K.usb_sock, bus, dev);
 }
 
+/* over the serial link: the pump sends <state>/esp-cmd as a 'C' frame and keeps the reply in <state>/esp-reply */
+static void tell_esp_serial(void) {
+    char reply_path[200], cmd_path[200], reply[256], cmd[200];
+    nl_state_path(reply_path, sizeof reply_path, "esp-reply");
+    nl_state_path(cmd_path, sizeof cmd_path, "esp-cmd");
+    if (nl_read_file(reply_path, reply, sizeof reply) > 0 && strstr(reply, "ok wifi")) {
+        F.esp_told = 1;
+        unlink(reply_path);
+        status("ESP32 has the hotspot");
+        return;
+    }
+    unlink(reply_path);
+    snprintf(cmd, sizeof cmd, "wifi \"%s\" \"%s\"", g_ssid, g_psk);
+    int ok = nl_write_private(cmd_path, cmd) == 0;
+    memset(cmd, 0, sizeof cmd);
+    status(ok ? "Sending the hotspot to the ESP32" : "Cannot write esp-cmd");
+}
+
 static void tell_esp(void) {
     char ssid[128], psk[200], body[360], err[64] = "";
+    if (g_serial) { tell_esp_serial(); return; }
     if (!g_post) { status("No HTTP client"); return; }
     nl_form_encode(g_ssid, ssid, sizeof ssid);
     nl_form_encode(g_psk, psk, sizeof psk);
@@ -427,8 +577,15 @@ static void reset(void) {
     }
     char prefix[48];
     snprintf(prefix, sizeof prefix, "prefix=%s", K.usb_sock);
+    nl_pid_stop(g_slip_pid);
+    g_slip_pid = 0;
     int n = nl_pidin_find(pidin, "io-pkt", prefix, pids, 8);
     for (int j = 0; j < n; j++) nl_pid_stop(pids[j]);
+    nl_pid_stop(g_serusb_pid);
+    g_serusb_pid = 0;
+    g_serial = g_usb_kind_known = 0;
+    nl_state_path(path, sizeof path, "esp-cmd");
+    unlink(path);
     restore_firewall(K.pf_anchor_bt);
     restore_firewall(K.pf_anchor_wifi);
     nl_log("setup: reset (%s)", nl_path_key(g_path));

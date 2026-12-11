@@ -63,7 +63,7 @@ enum { NL_STEP_TODO, NL_STEP_NOW, NL_STEP_OK, NL_STEP_FAIL };
 enum {
     NL_USER_NONE,               /* nothing to press: the user does something outside (pairs, plugs in) or waits */
     NL_USER_CODING,             /* "Change the coding": the user's yes for the coding write */
-    NL_USER_HOTSPOT,            /* "Enter hotspot name": the speller for the hotspot name and password */
+    NL_USER_HOTSPOT,            /* "Choose the hotspot": the scanned list (or the speller), then the password */
     NL_USER_RETRY               /* "Try again": do the step's action now */
 };
 
@@ -95,12 +95,16 @@ void nl_setup_plan(int path, const NlFacts *f, int confirmed, NlPlan *p);
 int nl_setup_screen(int path, const NlPlan *p, int can_undo, const char *status, char *out, int cap);
 
 /* ---- tool output -------------------------------------------------------------------------------------------- */
-/* Value of coding parameter `name` in the coding shell output: the text after '=' or ':' on the first line naming it.
+/* Value of coding parameter `name` in the coding shell output: VALUE of its getc block (sysetshellevo:
+ * " NAME: TELEFON_TELEMATIK_ONLINE / FUNC: PAN_PROFILE / ... / VALUE: AKTIV"), else the text after '=' or ':' on the
+ * first line naming it.
  * -> 1 on, 0 off ("nicht_aktiv", "not_active", "inactive", "0", "0x00", "off", "disabled"), -1 not found / unclear.
  * `raw` (may be 0) gets the value as printed. */
 int nl_coding_value(const char *text, const char *name, char *raw, int cap);
-/* The "on" value of `name` among the values the coding shell lists (caflist / dumpc): the first token that names
- * the parameter's active state ("va_PAN_PROFILE", "aktiv", "active") and not its inactive one. -> 1 found. */
+/* The group (block NAME) of coding parameter `name` in getc output: setc / dumpc / caflist need "GROUP.FUNC". */
+int nl_coding_group(const char *text, const char *name, char *group, int cap);
+/* The "on" value of `name` among the values the coding shell lists (caflist / dumpc): "GROUP.FUNC.AKTIV=0x01" -> AKTIV,
+ * else the first token that names the parameter's active state ("va_PAN_PROFILE", "aktiv", "active"). -> 1 found. */
 int nl_coding_on_value(const char *text, const char *name, char *out, int cap);
 
 /* First interface in `ifconfig -a` output whose name starts with `prefix` (e.g. "pan", "ecm"); `skip` (may be 0 or
@@ -112,6 +116,9 @@ int nl_ifconfig_find(const char *text, const char *prefix, const char *skip, cha
  * -> 1 found, *bus and *dev for devnp-ecm.so. */
 #define NL_USB_ID(bus, dev) ((bus) * 256 + (dev))
 int nl_usb_find_net(const char *text, const int *busy, int nbusy, int *bus, int *dev);
+/* A USB-serial bridge of an ESP32 dev board in `usb -v` output: Silicon Labs CP210x (0x10c4), WCH CH34x (0x1a86),
+ * FTDI (0x0403). -> 1 found, *vendor and *product for devc-serusb ("-d vid=0x10c4,did=0xea60"). */
+int nl_usb_find_serial(const char *text, int *vendor, int *product);
 /* USB devices that devnp-ecm.so already serves, from `pidin arg` ("busnum=B,devnum=D"). -> count. */
 int nl_pidin_usb_busy(const char *text, int *busy, int max);
 /* pids of the `pidin arg` lines that contain `word1` and `word2` (may be 0). -> count. */
@@ -130,8 +137,34 @@ int nl_form_encode(const char *in, char *out, int cap);
  * A letter event carries one letter, "del" for the delete key; the result carries the whole text. */
 int nl_speller_text(const unsigned char *p, unsigned n, char *out, int cap);
 
+/* The networks of an ESP32 `scan` reply ("ok scan 3: My iPhone (-48) | Home (-80) | My iPhone (-90)", strongest
+ * first) for the "Choose the hotspot" list (T39): names without the signal, no repeats, at most `max`. -> count. */
+#define NL_SCAN_MAX 6
+#define NL_SSID_BYTES 33
+int nl_scan_names(const char *reply, char names[][NL_SSID_BYTES], int max);
+
 /* The "on" value from the printed "off" one: "va_PAN_PROFILE_nicht_aktiv" -> "va_PAN_PROFILE". -> 1 derived. */
 int nl_coding_on_from_off(const char *raw, char *out, int cap);
+
+/* SLIP (RFC 1055) between the head unit and an ESP32 on a USB-serial cable: END 0xC0, ESC 0xDB, 0xDC / 0xDD.
+ * A frame's first byte is its kind (esp32/nbt_esp32.ino): 'P' an IPv4 packet, 'C' a command to the ESP32,
+ * 'R' its reply, 'L' / 'D' other traffic the head unit ignores. */
+#define NL_SLIP_MAX 1600
+/* END, kind, the escaped payload, END. -> length, -1 when it does not fit. */
+int nl_slip_encode(int kind, const unsigned char *in, int n, unsigned char *out, int cap);
+typedef struct {
+    unsigned char buf[NL_SLIP_MAX];
+    int len, esc, over;
+} NlSlip;
+/* Feed one received byte. -> length of a complete frame now in s->buf (kind first), 0 not yet; an overlong frame
+ * is dropped whole. The next call starts a new frame. */
+int nl_slip_feed(NlSlip *s, unsigned char b);
+
+/* An 'R' reply of the ESP32 ends in " *XX", the XOR of the text before it. Cuts it off in place.
+ * -> 1 intact, 0 damaged or without the checksum. */
+int nl_esp_reply_check(char *text);
+/* Which <state> file keeps a reply: "esp-status" (status), "esp-scan" (scan), "esp-reply" (the rest). */
+const char *nl_esp_reply_file(const char *text);
 
 /* The wpa_supplicant config for a WPA2 hotspot. -> length, -1 when it does not fit or a value has a '"' / newline. */
 int nl_wpa_conf(const char *ssid, const char *psk, char *out, int cap);

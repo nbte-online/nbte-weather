@@ -331,3 +331,35 @@ size_t wx_expand(const char *tmpl, const char *text, char *out, size_t cap) {
     out[j] = 0;
     return j;
 }
+
+/* "key":-12.3456 -> 1e-2 deg, rounded half away from zero; 0 when the key or a number is missing */
+static int json_deg_e2(const char *text, const char *key, long *out) {
+    const char *p = strstr(text, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == '"' || *p == ':') p++;
+    int neg = *p == '-';
+    if (neg || *p == '+') p++;
+    if (*p < '0' || *p > '9') return 0;
+    long ip = 0, frac = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') { if (ip < 100000) ip = ip * 10 + (*p - '0'); p++; }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { if (digits < 3) { frac = frac * 10 + (*p - '0'); digits++; } p++; }
+    }
+    while (digits < 3) { frac *= 10; digits++; }
+    long e3 = ip * 1000 + frac;                       /* 1e-3 deg */
+    long e2 = (e3 + 5) / 10;
+    *out = neg ? -e2 : e2;
+    return 1;
+}
+
+int wx_gps_json(const char *text, long *lat_e2, long *lon_e2) {
+    long la, lo;
+    if (!text || !json_deg_e2(text, "\"latitude\"", &la) || !json_deg_e2(text, "\"longitude\"", &lo)) return 0;
+    if (la < -9000 || la > 9000 || lo < -18000 || lo > 18000 || (la == 0 && lo == 0)) return 0;
+    *lat_e2 = la;
+    *lon_e2 = lo;
+    return 1;
+}

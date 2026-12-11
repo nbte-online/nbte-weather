@@ -4,23 +4,30 @@
  *   <state>/weatherd.pid, <state>/weatherd.log
  *   <state>/hold          while it exists nothing is fetched or written (review tools show their own records)
  * Location, first that works on every fetch (see docs/hu-gps-position.md):
- *   1. gps_file=PATH  - text file with NMEA ($GPRMC/$GPGGA, valid fix) or "lat,lon" lines, last valid line wins.
- *                       Read-only. The HU has no passive GPS file of its own (/dev/nav/gps is a single-reader queue
- *                       owned by NavigationPositioning - never read it); something else has to write this file.
+ *   1. car_gps=PATH   - the SDK's shared GPS file (nbte_gps.h, default /dev/shmem/nbte/gps): the Weather plugin
+ *                       publishes the HMI's own CDS navigation.GPSPosition there (nbte_gps_cds.hpp); used when it
+ *                       holds a fix at most car_gps_age seconds old (default 900), rounded here to 0.01 deg.
+ *                       "car_gps=" with no value: off.
+ *      gps_file=PATH  - text file with NMEA ($GPRMC/$GPGGA, valid fix) or "lat,lon" lines, last valid line wins
+ *                       (read-only, off by default). Never /dev/nav/gps: a single-reader queue owned by
+ *                       NavigationPositioning.
  *   2. lat=/lon=      - fixed position from the config.
- *   3. IP geolocation - only when the config has no lat/lon and geo_host is not empty (GET http://ip-api.com/json).
+ *   3. NetLink        - the position NetLink publishes with capability "internet" (its GPS, IP or manual place).
+ *   4. IP geolocation - only when the config has no lat/lon and geo_host is not empty (GET http://ip-api.com/json).
  *   (none of them: the built-in default 50.45/30.52)
  *
  *   weatherd [serve|once] [--conf FILE] [--state DIR] [--host H] [--port N]
  *
  * Config (key=value): lat=50.45  lon=30.52  place=Kyiv  interval=600  host=api.open-meteo.com  port=80
- *                     gps_file=/dev/shmem/weather/position.txt  gps_place=  geo_host=ip-api.com  geo_port=80
+ *                     car_gps=/dev/shmem/nbte/gps  car_gps_age=900  gps_file=  gps_place=
+ *                     geo_host=ip-api.com  geo_port=80
  * Network: only through capability "internet" (nbtapp.ini requires=internet, provider NetLink, SDK
  * nbus_internet_stack): NetLink finds the io-pkt stack that reaches the internet, Weather just uses it. No NetLink or
  * offline -> "No internet" on the screen and a retry next cycle. Read-only towards the car: nothing but this state dir. */
 #include "qnxmini.h"
 #include "wx_core.h"
 #include "wx_loc.h"
+#include "nbte_gps.h"                   /* the car position shared by the SDK GPS publisher */
 #include "../vendor/netlink/nl_net.h"   /* socket subset with QNX constants (read-only reuse, not modified) */
 #include "../vendor/netlink/nl_core.h"  /* nl_dns_build / nl_dns_parse_a (read-only reuse, not modified) */
 #include "nbte_bus.hpp"                 /* capability "internet" (after nl_net.h: reuses its socket layer) */
@@ -37,10 +44,13 @@ static struct {
     char dns[96];          /* own UDP A queries when the system resolver fails (it does on the HU / emulator) */
     int have_fixed;        /* lat= and lon= both given in the config */
     char gps_file[160];    /* position text file (empty: no GPS source) */
-    char gps_place[48];    /* place text while the GPS position is used ("" -> "GPS") */
+    char gps_place[48];    /* place text while the GPS position is used ("": the NetLink / IP city when near) */
     char geo_host[64];     /* IP geolocation host ("" disables) */
     int geo_port;
-} C = {5045, 3052, "", 600, "api.open-meteo.com", 80, "1.1.1.1,8.8.8.8,9.9.9.9", 0, "", "", "ip-api.com", 80};
+    char car_gps[96];      /* the SDK's shared GPS file (nbte_gps.h; "": off) */
+    long car_gps_age;      /* its fix counts while at most this many seconds old */
+} C = {5045, 3052, "", 600, "api.open-meteo.com", 80, "1.1.1.1,8.8.8.8,9.9.9.9", 0, "", "", "ip-api.com", 80,
+       NBTE_GPS_PATH, 900};
 
 static struct { int have; long lat_e2, lon_e2; char city[48]; } g_ip;   /* IP location, looked up once per run */
 static char g_src[8];                                                  /* last location source, for the log */
@@ -116,6 +126,8 @@ static void load_conf(const char *path) {
     if (wx_kv_get(text, "lon", v, sizeof v) && parse_deg(v, &d)) { C.lon_e2 = d; lo = 1; }
     C.have_fixed = la && lo;
     if (wx_kv_get(text, "gps_file", v, sizeof v)) snprintf(C.gps_file, sizeof C.gps_file, "%s", v);
+    if (wx_kv_get(text, "car_gps", v, sizeof v)) snprintf(C.car_gps, sizeof C.car_gps, "%s", v);
+    if (wx_kv_get(text, "car_gps_age", v, sizeof v) && strtol(v, 0, 10) > 0) C.car_gps_age = strtol(v, 0, 10);
     if (wx_kv_get(text, "gps_place", v, sizeof v)) snprintf(C.gps_place, sizeof C.gps_place, "%s", v);
     if (wx_kv_get(text, "geo_host", v, sizeof v)) snprintf(C.geo_host, sizeof C.geo_host, "%s", v);
     if (wx_kv_get(text, "geo_port", v, sizeof v) && strtol(v, 0, 10) > 0) C.geo_port = (int)strtol(v, 0, 10);
@@ -263,13 +275,55 @@ static void ip_lookup(void) {
     logf_("ip location failed: %s", err);
 }
 
-/* gps_file -> fixed lat/lon -> IP -> built-in default */
+/* the car's position as NetLink found it (capability "internet": lat_e4/lon_e4/place, NetLink >= 0.3.2) */
+static int netlink_location(long *lat, long *lon, char *place, size_t pcap) {
+    char body[1024], name[48] = "";
+    long la, lo;
+    if (nbus_use("internet", body, (int)sizeof body, NBUS_DEFAULT_MAX_AGE) < 0) return 0;
+    if (!nbus_json_long(body, "lat_e4", &la) || !nbus_json_long(body, "lon_e4", &lo)) return 0;
+    if (la < -900000 || la > 900000 || lo < -1800000 || lo > 1800000) return 0;
+    nbus_json_str(body, "place", name, (int)sizeof name);
+    char *comma = strchr(name, ',');                 /* "Valencia, Spain" -> "Valencia": the tile is narrow */
+    if (comma && comma != name) *comma = 0;
+    *lat = la / 100;
+    *lon = lo / 100;
+    snprintf(place, pcap, "%s", name[0] ? name : "NetLink");
+    return 1;
+}
+
+static long near_(long d) { return d < 0 ? -d : d; }
+
+/* a name for a GPS position: the NetLink / IP city when it is within ~0.5 deg (the tile wants a word, not "GPS") */
+static void gps_place_name(long lat, long lon, char *place, size_t pcap) {
+    long la, lo;
+    char name[48] = "";
+    snprintf(place, pcap, "%s", C.gps_place);
+    if (place[0]) return;
+    if (netlink_location(&la, &lo, name, sizeof name) && strcmp(name, "NetLink") &&
+        near_(la - lat) <= 50 && near_(lo - lon) <= 50) { snprintf(place, pcap, "%s", name); return; }
+    if (!C.have_fixed) ip_lookup();                 /* the same rule as for the position: no IP lookup with lat/lon */
+    if (g_ip.have && g_ip.city[0] && near_(g_ip.lat_e2 - lat) <= 50 && near_(g_ip.lon_e2 - lon) <= 50)
+        snprintf(place, pcap, "%s", g_ip.city);
+    else if (C.place[0] && C.have_fixed && near_(C.lat_e2 - lat) <= 50 && near_(C.lon_e2 - lon) <= 50)
+        snprintf(place, pcap, "%s", C.place);
+}
+
+/* car_gps -> gps_file -> fixed lat/lon -> NetLink's position -> IP -> built-in default */
 static const char *pick_location(long *lat, long *lon, char *place, size_t pcap) {
     char text[4096];
-    if (C.gps_file[0] && read_small(C.gps_file, text, sizeof text) > 0 && wx_position_parse(text, lat, lon)) {
-        snprintf(place, pcap, "%s", C.gps_place[0] ? C.gps_place : "GPS");
+    struct nbte_gps car;
+    if (C.car_gps[0] && nbte_gps_read_from(C.car_gps, &car, C.car_gps_age)) {
+        *lat = nbte_gps_round(car.lat_e6, 2);
+        *lon = nbte_gps_round(car.lon_e6, 2);
+        gps_place_name(*lat, *lon, place, pcap);
+        if (car.city[0] && !C.gps_place[0]) snprintf(place, pcap, "%s", car.city);   /* the car's map names it */
         return "gps";
     }
+    if (C.gps_file[0] && read_small(C.gps_file, text, sizeof text) > 0 && wx_position_parse(text, lat, lon)) {
+        gps_place_name(*lat, *lon, place, pcap);
+        return "gps";
+    }
+    if (!C.have_fixed && netlink_location(lat, lon, place, pcap)) return "netlink";
     if (!C.have_fixed) {
         ip_lookup();
         if (g_ip.have) { *lat = g_ip.lat_e2; *lon = g_ip.lon_e2; snprintf(place, pcap, "%s", g_ip.city); return "ip"; }
@@ -334,7 +388,7 @@ int main(int argc, char **argv) {
     char pidtxt[16], path[200];
     snprintf(pidtxt, sizeof pidtxt, "%d\n", (int)getpid());
     write_atomic("weatherd.pid", pidtxt);
-    logf_("serve: gps_file '%s', fixed %s %ld/%ld (1e-2 deg), every %d s, host %s", C.gps_file,
+    logf_("serve: car_gps '%s', gps_file '%s', fixed %s %ld/%ld (1e-2 deg), every %d s, host %s", C.car_gps, C.gps_file,
           C.have_fixed ? "yes" : "no", C.lat_e2, C.lon_e2, C.interval, C.host);
     for (;;) {
         int ok = held() ? 1 : fetch_once();

@@ -9,20 +9,24 @@
 //   hmiState 900  lines raDataModel 91..95 (temp + cond, detail, place, updated/source, status), version 90
 //   raAction 61   Update now
 //   pad view 950 -> model 96 (raListModel, tile cells), textModel 97 (menu label), iconModel 98 (menu preview)
+// Position: the SDK GPS publisher (nbte_gps_cds.hpp) listens to the HMI's own CDS broadcast navigation.GPSPosition
+// (nothing is taken from the navigation) and keeps /dev/shmem/nbte/gps for weatherd and any other app; weatherd
+// rounds it to 0.01 deg. Coordinates are never logged.
 // Log: /dev/shmem/weather-app.log
 #include "qnxmini.h"
 #include "bmw_pluginapp.hpp"
 #include "nbte_apps.hpp"
 #include "nbte_dev.hpp"
 #include "nbte_pad.hpp"
+#include "nbte_gps_cds.hpp"
 #include "wx_core.h"
 
 #ifdef WX_DIAG
 /* Diagnostic build (./build-diag.sh): no Parcel/setProperty imports (bisect against 0.1.x), and createApp probes
    dlopen() of candidate plugin files from inside HmiMain3D with the loader's own flags, logging dlerror(). */
-#define WX_APP_VERSION "0.3.9-diag"
+#define WX_APP_VERSION "0.4.1-diag"
 #else
-#define WX_APP_VERSION "0.3.9"
+#define WX_APP_VERSION "0.4.1"
 #endif
 
 namespace {
@@ -67,6 +71,8 @@ const unsigned kOpenScreenEvent = 965;             // <focusEvent> whose target 
 const unsigned kParamOverrideMask = 56, kParamTimeout = 57;
 const unsigned kFocusFirstTick = 2, kFocusGapTicks = 6;   // 10 s after registration, then every 30 s
 unsigned g_tick;
+bool g_cdsOn;
+unsigned g_gpsSeen;
 
 void alog(const char* fmt, ...) {
     char line[400];
@@ -254,6 +260,29 @@ void show(bmw::PluginApp* app) {
     showPad(app, text);
 }
 
+// ---- position from CDS: the SDK publisher (nbte_gps_cds.hpp) keeps /dev/shmem/nbte/gps for weatherd and any app ---
+void cdsSubscribe(bmw::PluginApp* app) {
+    if (g_cdsOn) return;
+    nbte::gps::subscribe(app);
+    g_cdsOn = true;
+    alog("CDS: GPS publisher on (navigation.GPSPosition + GPSExtendedInfo -> " NBTE_GPS_PATH ")");
+}
+
+void cdsUnsubscribe(bmw::PluginApp* app) {
+    if (!g_cdsOn) return;
+    nbte::gps::unsubscribe(app);
+    g_cdsOn = false;
+}
+
+// One log line when the first CDS position arrives (usable or not); the position itself is never logged.
+void gpsReport() {
+    nbte::gps::refresh();
+    const nbte::gps::State& s = nbte::gps::state();
+    if (g_gpsSeen || !s.positions) return;
+    g_gpsSeen = 1;
+    alog("CDS navigation.GPSPosition: %s", s.fixes ? "usable" : "no position");
+}
+
 // ---- polling (bmw::Runnable stand-in: vtable D1, D0, run) ------------------------------------------------------
 struct PollRunnable { void** vptr; };
 PollRunnable g_poll;
@@ -320,6 +349,10 @@ void pollRun(void*) {
     bmw::PluginApp* app = g_live;
     if (!app) { g_polling = false; return; }
     registerPads(app);
+#ifndef WX_DIAG
+    gpsReport();
+    if (g_tick == 1) cdsSubscribe(app);          // ~10 s after onInit (CDS wants the plugin settled first)
+#endif
     padFocusAttempts(app);
     openOnRequest(app);
     ++g_tick;
@@ -372,6 +405,9 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 
 void appOnFinalize(bmw::PluginApp* self) {
     alog("onFinalize");
+#ifndef WX_DIAG
+    cdsUnsubscribe(self);
+#endif
     g_live = 0;
     g_padsRegistered = false;
     g_tick = 0;

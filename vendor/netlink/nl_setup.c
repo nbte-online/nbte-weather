@@ -100,8 +100,8 @@ static void internet_step(Builder *b, const NlFacts *f, const char *fail1, const
 }
 
 static void hotspot_step(Builder *b, const NlFacts *f) {
-    if (!step(b, "Enter the hotspot", f->hotspot_known)) return;
-    hints(b->p, "Turn on the iPhone hotspot,", "then enter its name, password");
+    if (!step(b, "Choose the hotspot", f->hotspot_known)) return;
+    hints(b->p, "Turn on the iPhone hotspot,", "choose it, type the password");
     b->p->user = NL_USER_HOTSPOT;
 }
 
@@ -227,8 +227,55 @@ static int is_command_echo(const char *line, const char *at) {
     return 0;
 }
 
+/* "  KEY: value" of sysetshellevo's getc block -> value (trimmed) or 0 */
+static const char *block_field(char *line, const char *key) {
+    while (*line == ' ' || *line == '\t') line++;
+    size_t k = strlen(key);
+    if (strncmp(line, key, k) || line[k] != ':') return 0;
+    char *v = line + k + 1;
+    while (*v == ' ' || *v == '\t') v++;
+    int n = (int)strlen(v);
+    while (n && (v[n - 1] == '\r' || v[n - 1] == ' ' || v[n - 1] == '\t')) v[--n] = 0;
+    return v;
+}
+
+/* the block of `name` (" NAME: group / FUNC: name / ... / VALUE: x"): -> 1 found, group and value copied */
+static int coding_block(const char *text, const char *name, char *group, int gcap, char *value, int vcap) {
+    char cur_group[64] = "";
+    int in_block = 0;
+    for (const char *line = text; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[256];
+        const char *v;
+        if (len >= sizeof buf) len = sizeof buf - 1;
+        memcpy(buf, line, len);
+        buf[len] = 0;
+        line = end ? end + 1 : 0;
+        if ((v = block_field(buf, "NAME"))) { snprintf(cur_group, sizeof cur_group, "%s", v); in_block = 0; }
+        else if ((v = block_field(buf, "FUNC"))) in_block = !strcmp(v, name);
+        else if (in_block && (v = block_field(buf, "VALUE")) && *v) {
+            if (group) snprintf(group, (size_t)gcap, "%s", cur_group);
+            if (value) snprintf(value, (size_t)vcap, "%s", v);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int nl_coding_group(const char *text, const char *name, char *group, int cap) {
+    char value[64];
+    group[0] = 0;
+    return coding_block(text, name, group, cap, value, sizeof value) && group[0];
+}
+
 int nl_coding_value(const char *text, const char *name, char *raw, int cap) {
     size_t nlen = strlen(name);
+    char value[64];
+    if (coding_block(text, name, 0, 0, value, sizeof value)) {
+        if (raw) snprintf(raw, (size_t)cap, "%s", value);
+        return classify(value);
+    }
     for (const char *line = text; line && *line;) {
         const char *end = strchr(line, '\n');
         size_t len = end ? (size_t)(end - line) : strlen(line);
@@ -274,6 +321,10 @@ int nl_coding_on_value(const char *text, const char *name, char *out, int cap) {
         tok[len] = 0;
         if (classify(tok) == 0 || !strcmp(tok, name)) continue;
         char *at = strstr(tok, name);
+        if (at && at[nlen] == '.' && at[nlen + 1] && classify(at + nlen + 1) == 1) {   /* caflist GROUP.FUNC.AKTIV */
+            snprintf(out, (size_t)cap, "%s", at + nlen + 1);
+            return 1;
+        }
         if (at && at > tok && at[-1] != '.' && !at[nlen]) {       /* "va_PAN_PROFILE", not "GROUP.PAN_PROFILE" */
             snprintf(out, (size_t)cap, "%s", tok);
             return 1;
@@ -362,6 +413,81 @@ int nl_usb_find_net(const char *text, const int *busy, int nbusy, int *bus, int 
         else if (field(buf, "Class") >= 0) cls = field(buf, "Class");
     }
     return 0;
+}
+
+int nl_usb_find_serial(const char *text, int *vendor, int *product) {
+    long v = -1, pr = -1;
+    for (const char *line = text; line;) {
+        const char *end = strchr(line, '\n');
+        char buf[160];
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        if (len >= sizeof buf) len = sizeof buf - 1;
+        memcpy(buf, line, len);
+        buf[len] = 0;
+        line = end ? end + 1 : 0;
+        if (field(buf, "Device Address") >= 0 || !strncmp(buf, "USB ", 4)) v = pr = -1;
+        else if (field(buf, "Vendor") >= 0) v = field(buf, "Vendor");
+        else if (field(buf, "Product") >= 0) pr = field(buf, "Product");
+        if (pr >= 0 && (v == 0x10c4 || v == 0x1a86 || v == 0x0403)) {
+            *vendor = (int)v;
+            *product = (int)pr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int nl_slip_encode(int kind, const unsigned char *in, int n, unsigned char *out, int cap) {
+    int k = 0;
+    if (cap < 3) return -1;
+    out[k++] = 0xC0;
+    for (int i = -1; i < n; i++) {
+        unsigned char b = i < 0 ? (unsigned char)kind : in[i];
+        if (k + 3 > cap) return -1;
+        if (b == 0xC0) { out[k++] = 0xDB; out[k++] = 0xDC; }
+        else if (b == 0xDB) { out[k++] = 0xDB; out[k++] = 0xDD; }
+        else out[k++] = b;
+    }
+    out[k++] = 0xC0;
+    return k;
+}
+
+int nl_slip_feed(NlSlip *s, unsigned char b) {
+    if (b == 0xC0) {
+        int n = s->over ? 0 : s->len;
+        s->len = s->esc = s->over = 0;
+        return n;
+    }
+    if (s->esc) {
+        s->esc = 0;
+        b = b == 0xDC ? 0xC0 : b == 0xDD ? 0xDB : b;
+    } else if (b == 0xDB) {
+        s->esc = 1;
+        return 0;
+    }
+    if (s->len < (int)sizeof s->buf) s->buf[s->len++] = b;
+    else s->over = 1;
+    return 0;
+}
+
+int nl_esp_reply_check(char *text) {
+    size_t n = strlen(text);
+    unsigned x = 0;
+    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+    if (n < 4 || text[n - 4] != ' ' || text[n - 3] != '*') return 0;
+    char *end;
+    long want = strtol(text + n - 2, &end, 16);
+    if (*end) return 0;
+    for (size_t i = 0; i < n - 4; i++) x ^= (unsigned char)text[i];
+    if ((long)x != want) return 0;
+    text[n - 4] = 0;
+    return 1;
+}
+
+const char *nl_esp_reply_file(const char *text) {
+    if (!strncmp(text, "ok nbt_esp32 ", 13)) return "esp-status";
+    if (!strncmp(text, "ok scan", 7) || !strncmp(text, "err scan", 8)) return "esp-scan";
+    return "esp-reply";
 }
 
 /* the number after `key` in `s`, -1 when missing */
@@ -498,4 +624,35 @@ int nl_speller_text(const unsigned char *p, unsigned n, char *out, int cap) {
     }
     out[len] = 0;
     return len;
+}
+
+int nl_scan_names(const char *reply, char names[][NL_SSID_BYTES], int max) {
+    const char *p = reply ? strchr(reply, ':') : 0;
+    int count = 0;
+    if (!p || strncmp(reply, "ok scan", 7)) return 0;
+    p++;
+    while (*p && count < max) {
+        const char *end = strstr(p, " | "), *stop;
+        if (!end) end = p + strlen(p);
+        while (p < end && *p == ' ') p++;
+        stop = end;
+        while (stop > p && (stop[-1] == '\n' || stop[-1] == '\r' || stop[-1] == ' ')) stop--;
+        if (stop > p && stop[-1] == ')') {                       /* " (-48)" */
+            const char *open_paren = stop - 1;
+            while (open_paren > p && *open_paren != '(') open_paren--;
+            if (*open_paren == '(' && open_paren == p) stop = p;          /* a hidden network: no name */
+            else if (*open_paren == '(' && open_paren[-1] == ' ') stop = open_paren - 1;
+        }
+        size_t n = (size_t)(stop - p);
+        if (n > 0 && n < NL_SSID_BYTES) {
+            int seen = 0;
+            for (int i = 0; i < count && !seen; i++) seen = strlen(names[i]) == n && !strncmp(names[i], p, n);
+            if (!seen) {
+                memcpy(names[count], p, n);
+                names[count++][n] = 0;
+            }
+        }
+        p = *end ? end + 3 : end;
+    }
+    return count;
 }
