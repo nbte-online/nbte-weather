@@ -49,6 +49,7 @@ off_t lseek(int fd, off_t off, int whence);
 int ftruncate(int fd, off_t len);
 int fsync(int fd);
 int fcntl(int fd, int cmd, ...);
+int ioctl(int fd, int request, ...);
 int rename(const char *from, const char *to);
 int unlink(const char *path);
 int mkdir(const char *path, mode_t mode);

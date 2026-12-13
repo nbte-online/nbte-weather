@@ -26,7 +26,7 @@
    dlopen() of candidate plugin files from inside HmiMain3D with the loader's own flags, logging dlerror(). */
 #define WX_APP_VERSION "0.4.1-diag"
 #else
-#define WX_APP_VERSION "0.4.1"
+#define WX_APP_VERSION "0.4.2"
 #endif
 
 namespace {

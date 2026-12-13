@@ -84,8 +84,8 @@
            Settings, Multimedia, Navigation, Radio, Phone, OnlineApps, ConnectedDriveStore, OnlineServicesBON,
            OnlineServices, VehicleInformation, Addressbook. OnlineServices (CD) is hidden on cars without BON, so the
            same pad is offered on the two tiles whose lists are visible: My Vehicle and Navigation. -->
-      <pad id="950" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Com_Pad_NoCall" model="96" textModel="97" iconModel="98" weight="10"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e50"/></properties></pad>
-      <pad id="951" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" model="99" textModel="100" iconModel="98" weight="9"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e51"/></properties></pad>
+      <pad id="950" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Com_Pad_NoCall" action="60" model="96" textModel="97" iconModel="98" weight="10"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e50"/></properties></pad>
+      <pad id="951" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" action="60" model="99" textModel="100" iconModel="98" weight="9"><properties><property id="55" value="6f1c2a10-5e7d-4b8a-9c3e-0a1b2c3d4e51"/></properties></pad>
     </hmiViews>
   </pluginApp>
 </pluginApps>

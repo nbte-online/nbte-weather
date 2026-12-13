@@ -1,0 +1,14 @@
+{
+  "name": "Weather",
+  "version": "0.4.2",
+  "sha256": "b1cec2a4462965ab947d798320902bdb657b9bba84bd3719648d682aa6c235ed",
+  "bytes": 357199,
+  "files": 9,
+  "released": "2026-12-14",
+  "notes": [
+    "A touch on the weather tile opens the Weather screen"
+  ],
+  "requires": [
+    "internet"
+  ]
+}

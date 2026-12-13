@@ -1,0 +1,14 @@
+{
+  "name": "Weather",
+  "version": "0.3.10",
+  "sha256": "e2b28490e1554463e8db96000b7b290b5afcc076eba8b53202d8bade0e1f7442",
+  "bytes": 345174,
+  "files": 9,
+  "released": "2026-12-10",
+  "notes": [
+    "Uses NetLink's location before the IP lookup; no fixed city in the shipped settings"
+  ],
+  "requires": [
+    "internet"
+  ]
+}
