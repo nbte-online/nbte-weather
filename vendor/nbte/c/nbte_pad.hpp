@@ -42,8 +42,9 @@
  * LINE_ROOM; a host test checks an app's texts against it).
  * Pictures come from the app's ImageDB zip (manifest ImageDBFile, "<imageId>.png"); themeImage() takes a
  * preinstalled HMI resource handle instead.
- * Only the ConnectedDrive tile takes a plugin pad (HmiMain3D fixes padState 2230). A touch on the tile runs the pad
- * "action" (an hmiAction opens its state); a knob press opens the tile's own menu, as for stock tiles
+ * HmiMain3D puts plugin pads only in the ConnectedDrive tile (padState 2230); nbte_tilestate.hpp moves them to
+ * another home tile at run time (Deck > Widget tile, docs/connecteddrive-weather.md 18.13). A touch on the tile
+ * runs the pad "action" (an hmiAction opens its state); a knob press opens the tile's own menu, as for stock tiles
  * (docs/connecteddrive-weather.md 18.12).
  * Params of any stock widget: devtools/padspec/padspec.py pads.
  *

@@ -191,13 +191,17 @@ inline void deckReadNav(char* nav, int cap) {
 }
 
 /* The renderer is asked to draw: the list really has the focus. The aa_nav of the last window is taken as seen, so
- * only what the daemon writes for this one moves the HMI. */
-inline void deckOpen(DeckWindow& w) {
+ * only what the daemon writes for this one moves the HMI. hmiRow: the row the HMI list is on (it keeps it when Back
+ * comes from an app); the window opens on the same row, so the knob reaches every row of both. */
+inline void deckOpen(DeckWindow& w, int hmiRow = 0) {
     if (w.open) return;
     w.open = true;
     w.level = 0;
     deckReadNav(w.nav, sizeof w.nav);
-    deckSend(w, w.openCmd);
+    if (hmiRow <= 0 || strcmp(w.openCmd, "aa open apps")) { deckSend(w, w.openCmd); return; }   // the store: row 0
+    char cmd[64];
+    snprintf(cmd, sizeof cmd, "%s @%d", w.openCmd, hmiRow);
+    deckSend(w, cmd);
 }
 
 /* selectAction: the action id, then the row as a big-endian int32. The first report only sets where the list is. */
@@ -206,7 +210,7 @@ inline void deckSelect(DeckWindow& w, const bmw::Parcel& p) {
     if (!d || p.size() < 6) return;
     const unsigned n = p.size();
     const int row = (int)((unsigned)d[n - 4] << 24 | (unsigned)d[n - 3] << 16 | (unsigned)d[n - 2] << 8 | d[n - 1]);
-    deckOpen(w);
+    deckOpen(w, row);
     if (w.row >= 0 && row != w.row) { w.count += row - w.row; deckWriteRing(w); }
     w.row = row;
 }

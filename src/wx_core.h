@@ -11,6 +11,13 @@
 extern "C" {
 #endif
 
+#define WX_DAYS 5          /* forecast days after today (the app's "5-day forecast" screen) */
+typedef struct {
+    char date[11];         /* "2026-12-04" */
+    int code;              /* WMO weather code, -1 unknown */
+    long tmin_e1, tmax_e1; /* 0.1 C */
+} WxDay;
+
 typedef struct {
     long temp_e1;          /* 0.1 C */
     int code;              /* WMO weather code, -1 unknown */
@@ -20,6 +27,8 @@ typedef struct {
     char time[20];         /* "2026-12-03T14:15" local time of the observation, "" unknown */
     int has_daily;         /* 1 when tmin_e1 / tmax_e1 are set (today's "daily" forecast) */
     long tmin_e1, tmax_e1; /* 0.1 C, today's min / max */
+    int days;              /* forecast days after today in day[] (0..WX_DAYS) */
+    WxDay day[WX_DAYS];
 } WxNow;
 
 /* "/v1/forecast?latitude=50.45&longitude=30.52&current=..." - coordinates in 1e-2 degrees (the only precision that
@@ -29,7 +38,8 @@ int wx_request_path(char *out, size_t cap, long lat_e2, long lon_e2);
 /* Split an HTTP/1.x reply: -> status code (0 when not HTTP), *body points into resp. */
 int wx_http_body(const char *resp, const char **body);
 
-/* Parse an Open-Meteo forecast reply body (only the "current" object is read; "current_units" is skipped).
+/* Parse an Open-Meteo forecast reply body: the "current" object ("current_units" is skipped) and, when present, the
+ * "daily" arrays (index 0 = today's min / max, 1..WX_DAYS = the forecast days).
  * -> 1 when temperature and weather code were found. */
 int wx_parse_open_meteo(const char *body, WxNow *now);
 
@@ -47,6 +57,11 @@ int wx_icon_index(const char *name);
 /* in place: UTF-8 -> Latin-1 (code points above U+00FF become '?'); the pad widget reads char strings as Latin-1 */
 void wx_utf8_to_latin1(char *s);  /* wx_wmo_icon with night variants: sun -> moon, partly -> partly-night */
 
+/* "2026-12-04" -> 0 Sunday .. 6 Saturday, -1 when it is not a date */
+int wx_weekday(const char *date);
+/* "Fri 4   -3 / 2   Light snow": one forecast day as a line of the app's forecast screen */
+void wx_fmt_day(char *out, size_t cap, const WxDay *d);
+
 /* "12.3 C" / "-0.5 C" */
 void wx_fmt_temp(char *out, size_t cap, long temp_e1);
 /* "12.3 C" -> "12", "-1.6 C" -> "-2", "-0.4 C" -> "0", no number -> "--": the temperature as a whole number */
@@ -63,6 +78,7 @@ void wx_whole_temp(char *out, size_t cap, const char *temp);
  *   tmin=-1                today's min / max, whole degrees (empty without "daily")
  *   tmax=4
  *   range=-1 / 4           "min / max" as on the stock ConnectedDrive weather tile
+ *   day1=Fri 4   -3 / 2   Light snow   one line per forecast day (day1..dayN, only the days the reply had)
  * -> length, or -1 when it does not fit. */
 int wx_format_current(char *out, size_t cap, const WxNow *now, const char *place);
 

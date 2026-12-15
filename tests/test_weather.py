@@ -69,7 +69,7 @@ class CoreTest(Tmp):
         self.assertEqual(
             wx("path", 5045, -373).strip(),
             "/v1/forecast?latitude=50.45&longitude=-3.73&current=temperature_2m,relative_humidity_2m,"
-            "weather_code,wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min&forecast_days=1"
+            "weather_code,wind_speed_10m,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=6"
             "&timezone=auto")
         self.assertEqual(wx("path", -5, 0).strip().split("&")[0], "/v1/forecast?latitude=-0.05")
         self.assertEqual(wx("path", 9100, 0).strip(), "error")
@@ -86,6 +86,20 @@ class CoreTest(Tmp):
         self.assertIn("tmin=0\ntmax=22\nrange=0 / 22\n", out)
         cold = body.replace("[21.6]", "[-2.5]").replace("[-0.4]", "[-7.5]")
         self.assertIn("tmin=-8\ntmax=-3\nrange=-8 / -3\n", wx("parse", self.file("c.json", cold), "Kyiv"))
+
+    def test_parse_five_day_forecast(self):
+        daily = ('"daily":{"time":["2026-12-03","2026-12-04","2026-12-05","2026-12-06","2026-12-07","2026-12-08"],'
+                 '"weather_code":[3,71,0,95,61,null],"temperature_2m_max":[1.2,-2.5,4.4,10.6,7,3],'
+                 '"temperature_2m_min":[-3,-7.5,-1.2,2.4,0.4,-1]}')
+        out = wx("parse", self.file("f.json", SAMPLE[:-1] + "," + daily + "}"), "Kyiv")
+        self.assertIn("range=-3 / 1\n", out)
+        self.assertIn("day1=Fri 4   -8 / -3   Light snow\nday2=Sat 5   -1 / 4   Clear sky\n"
+                      "day3=Sun 6   2 / 11   Thunderstorm\nday4=Mon 7   0 / 7   Light rain\n"
+                      "day5=Tue 8   -1 / 3   Unknown\n", out)
+        short = daily.replace(',"2026-12-08"]', ']').replace(",null]", "]").replace(",3]", "]").replace(",-1]", "]")
+        out = wx("parse", self.file("g.json", SAMPLE[:-1] + "," + short + "}"), "Kyiv")
+        self.assertIn("day4=", out)
+        self.assertNotIn("day5=", out)
 
     def test_condition_text_ids_match_text_db(self):
         sys.path.insert(0, os.path.join(APP, "res"))

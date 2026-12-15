@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
         const char *text = slurp(argv[2]), *body = text;
         if (!strncmp(text, "HTTP/", 5) && wx_http_body(text, &body) != 200) { puts("none"); return 0; }
         WxNow now;
-        char out[512];
+        char out[1024];
         if (!wx_parse_open_meteo(body, &now) || wx_format_current(out, sizeof out, &now, argc > 3 ? argv[3] : "") < 0) {
             puts("none");
             return 0;

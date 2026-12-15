@@ -18,7 +18,7 @@
  *
  *   weatherd [serve|once] [--conf FILE] [--state DIR] [--host H] [--port N]
  *
- * Config (key=value): lat=50.45  lon=30.52  place=Kyiv  interval=600  host=api.open-meteo.com  port=80
+ * Config (key=value): lat=50.45  lon=30.52  place=Kyiv  interval=1800  host=api.open-meteo.com  port=80
  *                     car_gps=/dev/shmem/nbte/gps  car_gps_age=900  gps_file=  gps_place=
  *                     geo_host=ip-api.com  geo_port=80
  * Network: only through capability "internet" (nbtapp.ini requires=internet, provider NetLink, SDK
@@ -49,7 +49,7 @@ static struct {
     int geo_port;
     char car_gps[96];      /* the SDK's shared GPS file (nbte_gps.h; "": off) */
     long car_gps_age;      /* its fix counts while at most this many seconds old */
-} C = {5045, 3052, "", 600, "api.open-meteo.com", 80, "1.1.1.1,8.8.8.8,9.9.9.9", 0, "", "", "ip-api.com", 80,
+} C = {5045, 3052, "", 1800, "api.open-meteo.com", 80, "1.1.1.1,8.8.8.8,9.9.9.9", 0, "", "", "ip-api.com", 80,
        NBTE_GPS_PATH, 900};
 
 static struct { int have; long lat_e2, lon_e2; char city[48]; } g_ip;   /* IP location, looked up once per run */
@@ -341,9 +341,25 @@ static int held(void) {
     return access(path, F_OK) == 0;
 }
 
+/* Where the last good forecast was for: a new city or a move of MOVE_E2 (1e-2 deg, about 11 km) fetches at once,
+ * so the interval can stay long (the weather changes slowly, the place changes when the car drives). */
+#define MOVE_E2 10
+#define MOVE_CHECK_S 60
+static struct { int have; long lat_e2, lon_e2; char place[48]; } g_last;
+
+static int moved(void) {
+    char place[48];
+    long lat, lon;
+    if (!g_last.have) return 0;
+    pick_location(&lat, &lon, place, sizeof place);
+    if (place[0] && g_last.place[0] && strcmp(place, g_last.place)) return 1;
+    long dlat = lat - g_last.lat_e2, dlon = lon - g_last.lon_e2;
+    return dlat >= MOVE_E2 || -dlat >= MOVE_E2 || dlon >= MOVE_E2 || -dlon >= MOVE_E2;
+}
+
 static int fetch_once(void) {
     static char resp[RESP_CAP];
-    char path[256], err[80] = "", out[512], place[48];
+    char path[256], err[80] = "", out[1024], place[48];
     long lat, lon;
     const char *src = pick_location(&lat, &lon, place, sizeof place);
     if (strcmp(src, g_src)) { logf_("location source %s: %ld/%ld (1e-2 deg)", src, lat, lon); snprintf(g_src, sizeof g_src, "%s", src); }
@@ -357,6 +373,10 @@ static int fetch_once(void) {
         if (status == 200 && wx_parse_open_meteo(body, &now)) {
             if (held()) return 1;
             if (wx_format_current(out, sizeof out, &now, place) > 0) write_atomic("current.txt", out);
+            g_last.have = 1;
+            g_last.lat_e2 = lat;
+            g_last.lon_e2 = lon;
+            snprintf(g_last.place, sizeof g_last.place, "%s", place);
             logf_("ok stack %s: %ld/10 C code %d", g_stack[0] ? g_stack : "default", now.temp_e1, now.code);
             return 1;
         }
@@ -366,7 +386,7 @@ static int fetch_once(void) {
     char msg[160];
     snprintf(msg, sizeof msg, "temp=--\ncond=No weather data\ndetail=%s\nicon=unknown\nplace=%s\nupdated=\nsource=open-meteo.com\n",
              err, place);
-    char old[600];
+    char old[1024];
     path_in(path, sizeof path, "current.txt");
     if (read_small(path, old, sizeof old) <= 0 || strstr(old, "temp=--")) write_atomic("current.txt", msg);   /* keep last good */
     return 0;
@@ -399,6 +419,7 @@ int main(int argc, char **argv) {
             if (access(path, F_OK) == 0) { unlink(path); break; }
             path_in(path, sizeof path, "stop");
             if (access(path, F_OK) == 0) { unlink(path); logf_("stop"); return 0; }
+            if (s % MOVE_CHECK_S == MOVE_CHECK_S - 1 && moved()) { logf_("place changed"); break; }
         }
     }
 }

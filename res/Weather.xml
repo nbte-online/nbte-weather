@@ -16,6 +16,7 @@
     <actions>
       <hmiAction id="60" target="900" />
       <raAction id="61" />
+      <hmiAction id="62" target="905" />
     </actions>
     <models>
       <raDataModel id="90" />
@@ -23,7 +24,12 @@
       <raDataModel id="92" />
       <raDataModel id="93" />
       <raDataModel id="94" />
-      <raDataModel id="95" />
+      <!-- 0.5.0: rows of the 5-day forecast state 905 (current.txt day1..day5) -->
+      <raDataModel id="102" />
+      <raDataModel id="103" />
+      <raDataModel id="104" />
+      <raDataModel id="105" />
+      <raDataModel id="106" />
       <!-- pad: tile rows (raListModel, see showPad), row label in "Contents of main menu" and its preview image
            (ids from res/make_db.py -> Weather_ALL_Texts.zip / Weather_ALL_Images.zip) -->
       <!-- CustomMapping: column c binds to the pad widget (LT_Table_ID6L_Com_Pad_NoCall) param named by the c-th key;
@@ -64,11 +70,20 @@
       <hmiState id="900" text="Weather">
         <components>
           <label id="991" model="91" text="Weather: waiting for data"><properties><property id="2" value="false"/></properties></label>
+          <button id="902" action="62" text="5-day forecast" />
+          <button id="901" action="61" text="Update now" />
           <label id="992" model="92" text=" "><properties><property id="2" value="false"/></properties></label>
           <label id="993" model="93" text=" "><properties><property id="2" value="false"/></properties></label>
-          <label id="995" model="95" text=" "><properties><property id="2" value="false"/></properties></label>
-          <button id="901" action="61" text="Update now" />
           <label id="990" model="90" text="Weather"><properties><property id="2" value="false"/></properties></label>
+        </components>
+      </hmiState>
+      <hmiState id="905" text="5-day forecast">
+        <components>
+          <label id="981" model="102" text="No forecast yet"><properties><property id="2" value="false"/></properties></label>
+          <label id="982" model="103" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="983" model="104" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="984" model="105" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="985" model="106" text=" "><properties><property id="2" value="false"/></properties></label>
         </components>
       </hmiState>
     </hmiStates>

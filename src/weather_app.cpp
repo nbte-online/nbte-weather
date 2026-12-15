@@ -6,8 +6,9 @@
 // to hang the polling on) and pushes changed lines to the models. "Update now" creates /dev/shmem/weather/refresh.
 //
 // ids shared with Weather.xml:
-//   hmiState 900  lines raDataModel 91..95 (temp + cond, detail, place, updated/source, status), version 90
+//   hmiState 900  lines raDataModel 91..93 (temp + cond, detail or daemon status, place + updated), version 90
 //   raAction 61   Update now
+//   hmiState 905  "5-day forecast" (hmiAction 62 from a button of 900): raDataModel 102..106, one day per row
 //   pad view 950 -> model 96 (raListModel, tile cells), textModel 97 (menu label), iconModel 98 (menu preview)
 // Position: the SDK GPS publisher (nbte_gps_cds.hpp) listens to the HMI's own CDS broadcast navigation.GPSPosition
 // (nothing is taken from the navigation) and keeps /dev/shmem/nbte/gps for weatherd and any other app; weatherd
@@ -26,13 +27,14 @@
    dlopen() of candidate plugin files from inside HmiMain3D with the loader's own flags, logging dlerror(). */
 #define WX_APP_VERSION "0.4.1-diag"
 #else
-#define WX_APP_VERSION "0.4.2"
+#define WX_APP_VERSION "0.5.0"
 #endif
 
 namespace {
 
 const unsigned kActUpdate = 61;
 const unsigned kVersionModel = 90, kLine0 = 91, kPadModel = 96, kPicturePadModel = 99;
+const unsigned kDayModel = 102;   // raDataModel 102..106: rows of the "5-day forecast" state 905 (day1..day5)
 const char* const kStateDir = "/dev/shmem/weather";
 const char* const kLogPath = "/dev/shmem/weather-app.log";
 const unsigned kPollMs = 5000;
@@ -229,6 +231,16 @@ void showPad(bmw::PluginApp* app, const char* current) {
     fillPad(app, kPicturePadModel, cells, current);
 }
 
+// The forecast rows come ready-made from weatherd (current.txt day1..day5, see wx_core.h wx_fmt_day).
+void showDays(bmw::PluginApp* app, const char* text) {
+    char key[8], line[64];
+    for (unsigned i = 0; i < WX_DAYS; i++) {
+        snprintf(key, sizeof key, "day%u", i + 1);
+        if (!wx_kv_get(text, key, line, sizeof line)) snprintf(line, sizeof line, "%s", i ? " " : "No forecast yet");
+        app->updateModel(kDayModel + i, line);
+    }
+}
+
 void show(bmw::PluginApp* app) {
     char path[128], text[1024];
     statePath(path, sizeof path, "current.txt");
@@ -249,14 +261,15 @@ void show(bmw::PluginApp* app) {
     wx_kv_get(text, "updated", updated, sizeof updated);
     snprintf(line, sizeof line, "%s  %s", temp, cond);
     app->updateModel(kLine0, line);
-    app->updateModel(kLine0 + 1, detail[0] ? detail : " ");
+    /* no status row (the buttons sit right under the summary): a stopped daemon replaces the detail line */
+    app->updateModel(kLine0 + 1, !running ? "weatherd not running" : detail[0] ? detail : " ");
     /* place + time share one row: the state shows 6 rows and labels cannot take focus to scroll */
     /* a row clips after about kRowRoom characters; the data source is named on the version row */
     snprintf(line, sizeof line, "%s%s%s%s", place, place[0] && updated[0] ? " - " : "", updated[0] ? "updated " : "",
              updated);
     if (strlen(line) > kRowRoom && place[0] && updated[0]) snprintf(line, sizeof line, "%s, %s", place, updated);
     app->updateModel(kLine0 + 2, line[0] ? line : " ");
-    app->updateModel(kLine0 + 4, running ? " " : "weatherd not running");
+    showDays(app, text);
     showPad(app, text);
 }
 

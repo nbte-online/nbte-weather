@@ -18,7 +18,7 @@ int wx_request_path(char *out, size_t cap, long lat_e2, long lon_e2) {
     fmt_fixed(la, sizeof la, lat_e2, 2);
     fmt_fixed(lo, sizeof lo, lon_e2, 2);
     int n = snprintf(out, cap, "/v1/forecast?latitude=%s&longitude=%s&current=temperature_2m,relative_humidity_2m,"
-                     "weather_code,wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min&forecast_days=1"
+                     "weather_code,wind_speed_10m,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=6"
                      "&timezone=auto", la, lo);
     return n < 0 || (size_t)n >= cap ? -1 : n;
 }
@@ -35,41 +35,74 @@ int wx_http_body(const char *resp, const char **body) {
     return status;
 }
 
-/* number after "key": inside obj (obj..end), fixed point with `decimals` digits (rounded) -> 1 found */
-static int json_fixed(const char *obj, const char *end, const char *key, int decimals, long *out) {
+/* fixed point number at q with `decimals` digits (rounded) -> 1 found */
+static int parse_fixed(const char *q, int decimals, long *out) {
+    int neg = 0;
+    if (*q == '-') { neg = 1; q++; }
+    if (!is_digit(*q)) return 0;
+    long ip = 0, fp = 0;
+    int fd = 0, round = 0;
+    while (is_digit(*q)) ip = ip * 10 + (*q++ - '0');
+    if (*q == '.') {
+        q++;
+        while (is_digit(*q)) {
+            if (fd < decimals) { fp = fp * 10 + (*q - '0'); fd++; }
+            else if (fd == decimals) { round = *q >= '5'; fd++; }
+            q++;
+        }
+    }
+    for (int i = fd < decimals ? fd : decimals; i < decimals; i++) fp *= 10;
+    long scale = 1;
+    for (int i = 0; i < decimals; i++) scale *= 10;
+    long v = ip * scale + fp + round;
+    *out = neg ? -v : v;
+    return 1;
+}
+
+static int is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+/* the value after "key": inside obj..end (whitespace skipped), 0 when missing */
+static const char *json_value(const char *obj, const char *end, const char *key) {
     char pat[48];
     snprintf(pat, sizeof pat, "\"%s\"", key);
     size_t pl = strlen(pat);
-    for (const char *p = obj; p && p < end; p++) {
+    for (const char *p = obj; p && p < end; p += pl) {
         p = strstr(p, pat);
         if (!p || p >= end) return 0;
         const char *q = p + pl;
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        while (is_space(*q)) q++;
         if (*q != ':') continue;
         q++;
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == '[') q++;    /* "daily" values are arrays */
-        int neg = 0;
-        if (*q == '-') { neg = 1; q++; }
-        if (!is_digit(*q)) return 0;
-        long ip = 0, fp = 0;
-        int fd = 0, round = 0;
-        while (is_digit(*q)) ip = ip * 10 + (*q++ - '0');
-        if (*q == '.') {
-            q++;
-            while (is_digit(*q)) {
-                if (fd < decimals) { fp = fp * 10 + (*q - '0'); fd++; }
-                else if (fd == decimals) { round = *q >= '5'; fd++; }
-                q++;
-            }
-        }
-        for (int i = fd < decimals ? fd : decimals; i < decimals; i++) fp *= 10;
-        long scale = 1;
-        for (int i = 0; i < decimals; i++) scale *= 10;
-        long v = ip * scale + fp + round;
-        *out = neg ? -v : v;
-        return 1;
+        while (is_space(*q)) q++;
+        return q;
     }
     return 0;
+}
+
+/* element idx of the array value of "key" (q points past '[' and idx commas), 0 when missing or a null */
+static const char *json_item(const char *obj, const char *end, const char *key, int idx) {
+    const char *q = json_value(obj, end, key);
+    if (!q || *q != '[') return 0;
+    q++;
+    for (int i = 0; i < idx; i++) {
+        while (*q && *q != ',' && *q != ']') q++;
+        if (*q != ',') return 0;
+        q++;
+    }
+    while (is_space(*q)) q++;
+    return *q == ']' || *q == 'n' ? 0 : q;
+}
+
+/* number after "key": inside obj (obj..end); the first element when the value is an array */
+static int json_fixed(const char *obj, const char *end, const char *key, int decimals, long *out) {
+    const char *q = json_value(obj, end, key);
+    if (q && *q == '[') q = json_item(obj, end, key, 0);
+    return q && parse_fixed(q, decimals, out);
+}
+
+static int json_item_fixed(const char *obj, const char *end, const char *key, int idx, int decimals, long *out) {
+    const char *q = json_item(obj, end, key, idx);
+    return q && parse_fixed(q, decimals, out);
 }
 
 static int json_string(const char *obj, const char *end, const char *key, char *out, size_t cap) {
@@ -109,6 +142,17 @@ static void parse_daily(const char *body, WxNow *now) {
     now->tmin_e1 = lo;
     now->tmax_e1 = hi;
     now->has_daily = 1;
+    for (int i = 1; i <= WX_DAYS; i++) {
+        WxDay *d = &now->day[i - 1];
+        long code;
+        const char *t = json_item(obj, end, "time", i);
+        if (!t || *t != '"' || !json_item_fixed(obj, end, "temperature_2m_min", i, 1, &d->tmin_e1) ||
+            !json_item_fixed(obj, end, "temperature_2m_max", i, 1, &d->tmax_e1))
+            break;
+        d->code = json_item_fixed(obj, end, "weather_code", i, 0, &code) ? (int)code : -1;
+        snprintf(d->date, sizeof d->date, "%.10s", t + 1);
+        now->days = i;
+    }
 }
 
 int wx_parse_open_meteo(const char *body, WxNow *now) {
@@ -241,6 +285,24 @@ static long round_deg(long e1) {
     return e1 < 0 ? -a : a;
 }
 
+int wx_weekday(const char *date) {
+    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    for (int i = 0; i < 10; i++)
+        if (i == 4 || i == 7 ? date[i] != '-' : !is_digit(date[i])) return -1;
+    int y = (int)strtol(date, 0, 10), m = (int)strtol(date + 5, 0, 10), d = (int)strtol(date + 8, 0, 10);
+    if (m < 1 || m > 12 || d < 1 || d > 31) return -1;
+    if (m < 3) y--;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;   /* Sakamoto */
+}
+
+void wx_fmt_day(char *out, size_t cap, const WxDay *d) {
+    static const char *const names[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    const int wd = wx_weekday(d->date);
+    const int mday = wd < 0 ? 0 : (int)strtol(d->date + 8, 0, 10);
+    snprintf(out, cap, "%s %d   %ld / %ld   %s", wd < 0 ? "?" : names[wd], mday, round_deg(d->tmin_e1),
+             round_deg(d->tmax_e1), wx_wmo_text(d->code));
+}
+
 void wx_fmt_temp(char *out, size_t cap, long temp_e1) {
     char n[16];
     fmt_fixed(n, sizeof n, temp_e1, 1);
@@ -273,6 +335,11 @@ int wx_format_current(char *out, size_t cap, const WxNow *now, const char *place
                      "tmin=%s\ntmax=%s\nrange=%s\n",
                      temp, wx_wmo_text(now->code), detail, wx_icon(now->code, now->is_day), place ? place : "", updated,
                      tmin, tmax, range);
+    for (int i = 0; i < now->days && n > 0 && (size_t)n < cap; i++) {
+        char line[64];
+        wx_fmt_day(line, sizeof line, &now->day[i]);
+        n += snprintf(out + n, cap - (size_t)n, "day%d=%s\n", i + 1, line);
+    }
     return n < 0 || (size_t)n >= cap ? -1 : n;
 }
 
